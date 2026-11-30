@@ -1,0 +1,95 @@
+# ==============================================================================
+# CarKaraoke .gitignore
+# Keeps personal machine state, credentials, secrets, test suites, build files,
+# and non-runtime artifacts strictly local on your computer.
+# ==============================================================================
+
+# --- Test Suites & Test Artifacts (excluded from repo) ---
+Car kareokeTests/
+Car kareokeUITests/
+*Tests/
+*UITests/
+*.xctestplan
+*.xcresult
+*.xcresult/
+
+# --- Secrets, API Keys, Tokens, Certificates & Local Config ---
+.env
+.env.*
+*.env
+*Secret*
+*Secrets*
+*Credentials*
+*Token*
+*.xcconfig
+!Shared.xcconfig
+Config.local.*
+*.local.*
+*.key
+*.pem
+*.p8
+*.p12
+*.cer
+*.crt
+*.mobileprovision
+*.provisionprofile
+GoogleService-Info.plist
+
+# --- Xcode Personal User Data & Workspace State ---
+**/xcuserdata/
+*.xcuserdatad/
+*.xcuserstate
+**/xcshareddata/IDEWorkspaceChecks.plist
+**/xcshareddata/WorkspaceSettings.xcsettings
+*.xccheckout
+*.moved-aside
+*.pbxuser
+!default.pbxuser
+*.mode1v3
+!default.mode1v3
+*.mode2v3
+!default.mode2v3
+*.perspectivev3
+!default.perspectivev3
+*.xcscmblueprint
+
+# --- Xcode Build Outputs, Archives, Symbols & Caches ---
+build/
+Build/
+DerivedData/
+ModuleCache/
+*.hmap
+*.ipa
+*.xcarchive
+*.dSYM.zip
+*.dSYM
+*.app
+*.appex
+*.o
+*.swiftmodule
+*.swiftdoc
+
+# --- Local Audio, Lyric Files, Logs & Temp Files ---
+*.lrc
+*.mp3
+*.m4a
+*.wav
+*.flac
+*.aac
+*.log
+*.tmp
+*.swp
+*.swo
+*~
+
+# --- macOS & Editor/Agent Clutter ---
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
+.cursor/
+.gemini/
