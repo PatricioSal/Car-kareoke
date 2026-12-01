@@ -2,7 +2,7 @@
 //  SettingsView.swift
 //  Car kareoke
 //
-//  Configures millisecond lyrics sync buffer, instant Resync, CarPlay typography,
+//  Configures millisecond lyrics sync buffer, CarPlay pacing, typography,
 //  visible line count (1/2/3), and Light/Dark CarPlay Dashboard preview.
 //
 
@@ -10,6 +10,7 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject private var model: KaraokeAppModel
+    let syncEngine: LyricSyncEngine
 
     var body: some View {
         NavigationStack {
@@ -22,6 +23,9 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(KaraokeTheme.backgroundView)
             .navigationTitle("Settings")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
         }
     }
 
@@ -29,17 +33,18 @@ struct SettingsView: View {
 
     private var syncBufferSection: some View {
         Section {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("Sync Buffer")
-                        .font(.headline)
+                    Text("Sync buffer")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(KaraokeTheme.textPrimary)
                     Spacer()
                     Text(formattedOffset(model.settings.syncOffsetMs))
-                        .font(.subheadline.monospacedDigit().bold())
+                        .font(.subheadline.monospacedDigit().weight(.medium))
                         .foregroundStyle(
                             model.settings.syncOffsetMs == 0
-                                ? Color.secondary
-                                : KaraokeTheme.sunsetGold
+                                ? KaraokeTheme.textSecondary
+                                : KaraokeTheme.amber
                         )
                 }
 
@@ -49,68 +54,95 @@ struct SettingsView: View {
                         set: { newValue in
                             var updated = model.settings
                             updated.syncOffsetMs = Int(newValue.rounded())
-                            model.updateSettings(updated)
+                            model.updateSettings(updated, immediate: false)
                         }
                     ),
                     in: -3000...3000,
                     step: 50
                 )
-                .tint(KaraokeTheme.sunsetGold)
+                .tint(KaraokeTheme.amber)
 
                 HStack {
-                    Text("-3000 ms (Later)")
+                    Text("-3000 ms (later)")
                     Spacer()
                     Text("0 ms")
                     Spacer()
-                    Text("+3000 ms (Earlier)")
+                    Text("+3000 ms (earlier)")
                 }
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(KaraokeTheme.textMuted)
 
                 HStack(spacing: 8) {
-                    nudgeButton(deltaMs: -250, label: "-250 ms")
-                    nudgeButton(deltaMs: -50, label: "-50 ms")
+                    nudgeButton(deltaMs: -250, label: "-250")
+                    nudgeButton(deltaMs: -50, label: "-50")
 
                     Button("Reset") {
                         var updated = model.settings
                         updated.syncOffsetMs = 0
                         model.updateSettings(updated)
                     }
-                    .font(.caption.bold())
-                    .buttonStyle(.bordered)
+                    .font(.caption.weight(.medium))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 32)
+                    .background(
+                        KaraokeTheme.raised,
+                        in: RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
+                    )
+                    .foregroundStyle(model.settings.syncOffsetMs == 0 ? KaraokeTheme.textMuted : KaraokeTheme.textPrimary)
                     .disabled(model.settings.syncOffsetMs == 0)
 
-                    nudgeButton(deltaMs: 50, label: "+50 ms")
-                    nudgeButton(deltaMs: 250, label: "+250 ms")
+                    nudgeButton(deltaMs: 50, label: "+50")
+                    nudgeButton(deltaMs: 250, label: "+250")
                 }
-                .frame(maxWidth: .infinity)
             }
             .padding(.vertical, 4)
+            .listRowBackground(KaraokeTheme.surface)
+
+            Picker(
+                "CarPlay pacing",
+                selection: Binding(
+                    get: { model.settings.pacingMode },
+                    set: { newValue in
+                        var updated = model.settings
+                        updated.pacingMode = newValue
+                        model.updateSettings(updated)
+                    }
+                )
+            ) {
+                ForEach(LyricPacingMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .listRowBackground(KaraokeTheme.surface)
 
             Button {
                 Task { await model.resyncNow() }
             } label: {
                 HStack {
                     Label(
-                        model.isResyncing ? "Resyncing…" : "Resync Lyrics Now",
+                        model.isResyncing ? "Resyncing…" : "Resync lyrics now",
                         systemImage: "arrow.triangle.2.circlepath"
                     )
-                    .font(.headline)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(KaraokeTheme.textPrimary)
                     Spacer()
                     if model.isResyncing {
                         ProgressView()
+                            .tint(KaraokeTheme.amber)
                     } else if let syncedAt = model.lastResyncDate {
                         Text(syncedAt, style: .time)
                             .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(KaraokeTheme.textMuted)
                     }
                 }
             }
             .disabled(model.isResyncing)
+            .listRowBackground(KaraokeTheme.surface)
         } header: {
-            Text("Lyrics Sync Timing")
+            Text("Sync timing")
         } footer: {
-            Text("If lyrics appear behind the audio, slide right (+ms) to advance them earlier. If they appear too early, slide left (-ms). Tap Resync Now to re-lock immediately with Apple Music or Spotify.")
+            Text("Verse Chunks (~8–12s blocks) cuts Live Activity updates by 3–4× to stay inside iOS budgets and lets CarPlay widgets advance from one timeline reload. Slide +ms if lyrics lag, or -ms if they run early.")
         }
     }
 
@@ -120,20 +152,27 @@ struct SettingsView: View {
             updated.syncOffsetMs = min(max(updated.syncOffsetMs + deltaMs, -3000), 3000)
             model.updateSettings(updated)
         }
-        .font(.caption2.bold())
-        .buttonStyle(.bordered)
+        .font(.caption.monospacedDigit().weight(.medium))
+        .frame(maxWidth: .infinity)
+        .frame(height: 32)
+        .background(
+            KaraokeTheme.raised,
+            in: RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
+        )
+        .foregroundStyle(KaraokeTheme.textSecondary)
     }
 
     // MARK: - Typography & Density
 
     private var typographySection: some View {
-        Section("Typography & Density") {
+        Section("Display") {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("Font Size")
+                    Text("Font size")
+                        .foregroundStyle(KaraokeTheme.textPrimary)
                     Spacer()
                     Text("\(Int((model.settings.fontScale * 100).rounded()))%")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KaraokeTheme.textSecondary)
                         .monospacedDigit()
                 }
                 Slider(
@@ -142,17 +181,18 @@ struct SettingsView: View {
                         set: { newValue in
                             var updated = model.settings
                             updated.fontScale = newValue
-                            model.updateSettings(updated)
+                            model.updateSettings(updated, immediate: false)
                         }
                     ),
                     in: 0.85...1.45,
                     step: 0.05
                 )
-                .tint(KaraokeTheme.sunsetGold)
+                .tint(KaraokeTheme.amber)
             }
+            .listRowBackground(KaraokeTheme.surface)
 
             Picker(
-                "Visible Lines",
+                "Visible lines",
                 selection: Binding(
                     get: { model.settings.lineCount },
                     set: { newValue in
@@ -162,14 +202,15 @@ struct SettingsView: View {
                     }
                 )
             ) {
-                Text("1 Line").tag(1)
-                Text("2 Lines").tag(2)
-                Text("3 Lines").tag(3)
+                Text("1 line").tag(1)
+                Text("2 lines").tag(2)
+                Text("3 lines").tag(3)
             }
             .pickerStyle(.segmented)
+            .listRowBackground(KaraokeTheme.surface)
 
             Picker(
-                "Preview Theme",
+                "Preview theme",
                 selection: Binding(
                     get: { model.settings.previewAppearance },
                     set: { newValue in
@@ -184,145 +225,179 @@ struct SettingsView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .listRowBackground(KaraokeTheme.surface)
         }
     }
 
-    // MARK: - CarPlay Preview
+    // MARK: - CarPlay Dashboard Preview Moment
 
     private var previewSection: some View {
         Section {
-            carPlayPreviewCard
-                .listRowInsets(EdgeInsets(top: 12, leading: 12, bottom: 12, trailing: 12))
-                .listRowBackground(Color.clear)
+            CarPlayPreviewCard(
+                syncEngine: syncEngine,
+                song: model.currentSong,
+                settings: model.settings
+            )
+            .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
+            .listRowBackground(Color.clear)
         } header: {
-            Text("CarPlay Dashboard Preview (\(model.settings.previewAppearance.displayName))")
+            Text("CarPlay preview · \(model.settings.previewAppearance.displayName)")
         } footer: {
             Text("Read-only, high-contrast typography capped at 1–3 lines for glanceable passenger reading.")
         }
-    }
-
-    private var carPlayPreviewCard: some View {
-        let isDark = model.settings.previewAppearance == .dark
-        let bgColor = isDark ? KaraokeTheme.stageBackground : Color.white
-        let primaryText = isDark ? Color.white : Color.black
-        let secondaryText = isDark ? Color.white.opacity(0.68) : Color.black.opacity(0.65)
-        let tertiaryText = isDark ? Color.white.opacity(0.45) : Color.black.opacity(0.42)
-        let scale = model.settings.fontScale
-        let lineCount = model.settings.lineCount
-
-        let title = model.currentSong?.title ?? "Now Playing"
-        let prevLine = model.syncEngine.previousLine.isEmpty
-            ? "Previous lyric line"
-            : model.syncEngine.previousLine
-        let currLine = model.syncEngine.currentLine.isEmpty
-            ? "Current lyric appears large & crisp"
-            : model.syncEngine.currentLine
-        let nextLine = model.syncEngine.nextLine.isEmpty
-            ? "Next line cues up right below"
-            : model.syncEngine.nextLine
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Image(systemName: "music.mic")
-                    .font(.caption.bold())
-                    .foregroundStyle(KaraokeTheme.sunsetGold)
-                Text(title)
-                    .font(.caption.bold())
-                    .foregroundStyle(secondaryText)
-                    .lineLimit(1)
-                Spacer()
-                Text("CARPLAY")
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(tertiaryText)
-            }
-
-            if lineCount >= 3 {
-                Text(prevLine)
-                    .font(.system(size: 13 * scale, weight: .medium, design: .rounded))
-                    .foregroundStyle(tertiaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-
-            Text(currLine)
-                .font(.system(size: 21 * scale, weight: .heavy, design: .rounded))
-                .foregroundStyle(primaryText)
-                .lineLimit(2)
-                .minimumScaleFactor(0.72)
-
-            if lineCount >= 2 {
-                Text(nextLine)
-                    .font(.system(size: 15 * scale, weight: .semibold, design: .rounded))
-                    .foregroundStyle(secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-        }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(bgColor)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .strokeBorder(
-                            isDark
-                                ? AnyShapeStyle(KaraokeTheme.accentGradient.opacity(0.55))
-                                : AnyShapeStyle(Color.black.opacity(0.15)),
-                            lineWidth: 1.5
-                        )
-                )
-        )
     }
 
     // MARK: - Diagnostics
 
     private var statusSection: some View {
         Section {
-            Toggle("Keep Screen Awake (Passenger Mode)", isOn: $model.keepScreenAwake)
-                .tint(KaraokeTheme.sunsetGold)
+            Toggle("Keep screen awake", isOn: $model.keepScreenAwake)
+                .tint(KaraokeTheme.amber)
+                .listRowBackground(KaraokeTheme.surface)
 
-            LabeledContent("Playback Anchor") {
+            LabeledContent("Playback anchor") {
                 if let start = model.effectivePlaybackStartDate {
                     Text(start, style: .time)
                         .font(.caption.monospacedDigit())
-                        .foregroundStyle(.green)
+                        .foregroundStyle(KaraokeTheme.positive)
                 } else {
-                    Text("Not Playing")
+                    Text("Idle")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(KaraokeTheme.textMuted)
                 }
             }
+            .listRowBackground(KaraokeTheme.surface)
 
             LabeledContent("App Group") {
                 Text(AppGroupConfig.suiteName)
                     .font(.caption.monospaced())
-                    .foregroundStyle(model.isAppGroupAvailable ? .green : .orange)
+                    .foregroundStyle(model.isAppGroupAvailable ? KaraokeTheme.positive : KaraokeTheme.amber)
             }
+            .listRowBackground(KaraokeTheme.surface)
+
             LabeledContent("Live Activities") {
                 Text(model.liveActivityManager.areActivitiesEnabled ? "Enabled" : "Disabled")
-                    .foregroundStyle(model.liveActivityManager.areActivitiesEnabled ? .green : .red)
+                    .font(.caption)
+                    .foregroundStyle(model.liveActivityManager.areActivitiesEnabled ? KaraokeTheme.positive : KaraokeTheme.negative)
             }
-            LabeledContent("Activity Updates Sent") {
+            .listRowBackground(KaraokeTheme.surface)
+
+            LabeledContent("Activity updates") {
                 Text("\(model.liveActivityManager.updateCount)")
-                    .monospacedDigit()
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(KaraokeTheme.textSecondary)
             }
-            LabeledContent("Widget Reloads (Session)") {
+            .listRowBackground(KaraokeTheme.surface)
+
+            LabeledContent("Widget reloads") {
                 Text("\(model.widgetReloadCount)")
-                    .monospacedDigit()
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(KaraokeTheme.textSecondary)
             }
-            Button("Reload CarPlay Widget") {
+            .listRowBackground(KaraokeTheme.surface)
+
+            Button("Reload CarPlay widget") {
                 model.reloadWidgetTimeline()
             }
+            .foregroundStyle(KaraokeTheme.amber)
+            .listRowBackground(KaraokeTheme.surface)
         } header: {
-            Text("CarPlay & Sync Diagnostics")
+            Text("Diagnostics")
         } footer: {
-            Text("Enable Keep Screen Awake if a passenger keeps CarKaraoke open on a mount so Spotify & CarPlay Live Activity update continuously without an APNs push server. CarPlay Widgets use one pre-scheduled timeline per song to stay within iOS's 40–70/day budget.")
+            Text("Enable Keep screen awake if a passenger keeps CarKaraoke mounted so Spotify and CarPlay Live Activity update continuously without a push server. CarPlay widgets schedule one timeline per song to stay within iOS's daily reload budget.")
         }
     }
 
     private func formattedOffset(_ ms: Int) -> String {
-        if ms == 0 { return "0 ms (Exact)" }
-        return ms > 0 ? "+\(ms) ms (Earlier)" : "\(ms) ms (Later)"
+        if ms == 0 { return "0 ms" }
+        return ms > 0 ? "+\(ms) ms (earlier)" : "\(ms) ms (later)"
+    }
+}
+
+/// Observes `syncEngine` in isolation so live lyric ticks only redraw the preview card, not the whole Form.
+private struct CarPlayPreviewCard: View {
+    @ObservedObject var syncEngine: LyricSyncEngine
+    let song: Song?
+    let settings: KaraokeDisplaySettings
+
+    var body: some View {
+        let isDark = settings.previewAppearance == .dark
+        let bgColor = isDark ? KaraokeTheme.stage : Color.white
+        let primaryText = isDark ? KaraokeTheme.textPrimary : Color(red: 0.07, green: 0.07, blue: 0.08)
+        let secondaryText = isDark ? KaraokeTheme.textSecondary : Color(red: 0.32, green: 0.32, blue: 0.35)
+        let mutedText = isDark ? KaraokeTheme.textMuted : Color(red: 0.50, green: 0.50, blue: 0.54)
+        let borderColor = isDark ? KaraokeTheme.hairlineStrong : Color.black.opacity(0.12)
+        let scale = settings.fontScale
+        let lineCount = settings.lineCount
+
+        let title = song?.title ?? "Blinding Lights"
+        let artist = song?.artist ?? "The Weeknd"
+        let prevLine = syncEngine.previousLine.isEmpty
+            ? "I said, ooh, I'm blinded by the lights"
+            : syncEngine.previousLine
+        let currLine = syncEngine.currentLine.isEmpty
+            ? "No, I can't sleep until I feel your touch"
+            : syncEngine.currentLine
+        let nextLine = syncEngine.nextLine.isEmpty
+            ? "I said, ooh, I'm drowning in the night"
+            : syncEngine.nextLine
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                InstrumentStatusDot(isActive: true)
+                Text("\(title) · \(artist)")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(secondaryText)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text("CarPlay")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(mutedText)
+            }
+
+            if lineCount >= 3 {
+                Text(prevLine)
+                    .font(.system(size: 13 * scale, weight: .regular))
+                    .foregroundStyle(mutedText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+
+            Text(currLine)
+                .font(.system(size: 20 * scale, weight: .semibold))
+                .foregroundStyle(primaryText)
+                .lineLimit(2)
+                .minimumScaleFactor(0.72)
+
+            if lineCount >= 2 {
+                Text(nextLine)
+                    .font(.system(size: 14 * scale, weight: .medium))
+                    .foregroundStyle(secondaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+            }
+
+            Capsule()
+                .fill(isDark ? KaraokeTheme.raised : Color.black.opacity(0.08))
+                .frame(height: 3)
+                .overlay(alignment: .leading) {
+                    GeometryReader { geo in
+                        Capsule()
+                            .fill(KaraokeTheme.amber)
+                            .frame(width: geo.size.width * 0.42)
+                    }
+                }
+                .padding(.top, 4)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: KaraokeTheme.cardRadius, style: .continuous)
+                .fill(bgColor)
+                .overlay(
+                    RoundedRectangle(cornerRadius: KaraokeTheme.cardRadius, style: .continuous)
+                        .strokeBorder(borderColor, lineWidth: 1)
+                )
+        )
     }
 }

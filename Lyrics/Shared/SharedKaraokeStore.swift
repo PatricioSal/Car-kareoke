@@ -1,9 +1,9 @@
 //
 //  SharedKaraokeStore.swift
-//  LyricsExtension (Shared between Car kareoke and LyricsExtension)
+//  Car kareoke (Shared between Car kareoke and LyricsExtension)
 //
-//  Identical copy of Car kareoke/Shared/SharedKaraokeStore.swift so both
-//  folder-synchronized targets compile without modifying Car kareoke.xcodeproj.
+//  Shares current song, lyrics, playback snapshot, and display/sync settings via
+//  App Group UserDefaults(suiteName:).
 //
 
 import Foundation

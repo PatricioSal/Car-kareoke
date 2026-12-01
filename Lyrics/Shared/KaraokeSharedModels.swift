@@ -1,9 +1,10 @@
 //
 //  KaraokeSharedModels.swift
-//  LyricsExtension (Shared between Car kareoke and LyricsExtension)
+//  Car kareoke (Shared between Car kareoke and LyricsExtension)
 //
-//  NOTE: Identical copy of Car kareoke/Shared/KaraokeSharedModels.swift so both
-//  folder-synchronized targets compile without modifying Car kareoke.xcodeproj.
+//  shortcut: identical copy lives in Lyrics/Shared/ because folder-synchronized
+//  targets cannot share a single file without editing Car kareoke.xcodeproj;
+//  upgrade by linking one Shared group if project edits are later allowed.
 //
 
 #if os(iOS)
@@ -57,6 +58,197 @@ public nonisolated struct Song: Identifiable, Codable, Hashable, Sendable {
     }
 }
 
+// MARK: - Verse / Chunk Pacing (Budget-Friendly CarPlay Engine)
+
+public nonisolated enum LyricPacingMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case verseChunks
+    case lineByLine
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .verseChunks: return "Verse Chunks"
+        case .lineByLine: return "Line by Line"
+        }
+    }
+}
+
+public nonisolated struct LyricChunk: Identifiable, Equatable, Hashable, Sendable {
+    public let id: Int
+    public let startTime: TimeInterval
+    public let primaryLine: String
+    public let secondaryLine: String
+    public let tertiaryLine: String
+
+    public init(
+        id: Int,
+        startTime: TimeInterval,
+        primaryLine: String,
+        secondaryLine: String = "",
+        tertiaryLine: String = ""
+    ) {
+        self.id = id
+        self.startTime = startTime
+        self.primaryLine = primaryLine
+        self.secondaryLine = secondaryLine
+        self.tertiaryLine = tertiaryLine
+    }
+
+    public var lastLine: String {
+        if !tertiaryLine.isEmpty { return tertiaryLine }
+        if !secondaryLine.isEmpty { return secondaryLine }
+        return primaryLine
+    }
+}
+
+public nonisolated enum LyricChunker {
+    /// Groups sorted `[LyricLine]` into readable 2-line (or up to `maxLinesPerChunk`) chunks
+    /// within `minSpacing`, suppressing sub-1.5s rapid-burst flips while keeping normal lines.
+    public static func buildChunks(
+        from lyrics: [LyricLine],
+        minSpacing: TimeInterval = 8.0,
+        maxLinesPerChunk: Int = 2
+    ) -> [LyricChunk] {
+        let sorted = lyrics.sorted { $0.time < $1.time }
+        guard !sorted.isEmpty else { return [] }
+
+        let clampedMaxLines = min(max(maxLinesPerChunk, 1), 3)
+        let burstFloor = min(minSpacing, 1.5)
+        var chunks: [LyricChunk] = []
+        var index = 0
+
+        while index < sorted.count {
+            let chunkStart = sorted[index].time
+            var collected: [String] = [sorted[index].text]
+            index += 1
+
+            while index < sorted.count, collected.count < clampedMaxLines {
+                let nextLine = sorted[index]
+                if nextLine.time - chunkStart < minSpacing {
+                    collected.append(nextLine.text)
+                    index += 1
+                } else {
+                    break
+                }
+            }
+
+            // Skip sub-1.5s duplicate/ad-lib bursts immediately after a full chunk so CarPlay doesn't thrash.
+            while index < sorted.count, sorted[index].time - chunkStart < burstFloor {
+                index += 1
+            }
+
+            chunks.append(
+                LyricChunk(
+                    id: chunks.count,
+                    startTime: chunkStart,
+                    primaryLine: collected.indices.contains(0) ? collected[0] : "",
+                    secondaryLine: collected.indices.contains(1) ? collected[1] : "",
+                    tertiaryLine: collected.indices.contains(2) ? collected[2] : ""
+                )
+            )
+        }
+
+        return chunks
+    }
+
+    /// Binary search for the active `LyricChunk` at `time`, returning previous, active, and next chunks.
+    public static func resolveChunk(
+        in chunks: [LyricChunk],
+        at time: TimeInterval
+    ) -> (chunk: LyricChunk?, nextChunk: LyricChunk?) {
+        let resolved = resolveChunkWindow(in: chunks, at: time)
+        return (resolved.current, resolved.next)
+    }
+
+    public static func resolveChunkWindow(
+        in chunks: [LyricChunk],
+        at time: TimeInterval
+    ) -> (previous: LyricChunk?, current: LyricChunk?, next: LyricChunk?) {
+        guard !chunks.isEmpty else { return (nil, nil, nil) }
+        let safeTime = max(0, time)
+
+        if safeTime < chunks[0].startTime {
+            return (nil, nil, chunks[0])
+        }
+
+        var low = 0
+        var high = chunks.count - 1
+        var active = 0
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if chunks[mid].startTime <= safeTime {
+                active = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+
+        let prev = active > 0 ? chunks[active - 1] : nil
+        let next = active + 1 < chunks.count ? chunks[active + 1] : nil
+        return (prev, chunks[active], next)
+    }
+
+    /// Maps the active chunk into `(previous, current, next)` display lines so `primaryLine`
+    /// is always in `current` and never hidden on compact 2-line CarPlay tiles.
+    public static func displayLines(
+        in chunks: [LyricChunk],
+        at time: TimeInterval,
+        fallbackTitle: String
+    ) -> (previous: String, current: String, next: String) {
+        let (prev, active, upcoming) = resolveChunkWindow(in: chunks, at: time)
+        if let chunk = active {
+            let nextLine = chunk.secondaryLine.isEmpty
+                ? (upcoming?.primaryLine ?? "")
+                : chunk.secondaryLine
+            return (
+                previous: prev?.lastLine ?? "",
+                current: chunk.primaryLine,
+                next: nextLine
+            )
+        } else if let first = upcoming {
+            return (
+                previous: "",
+                current: "♪  \(first.primaryLine)",
+                next: first.secondaryLine
+            )
+        }
+        return ("", fallbackTitle, "")
+    }
+
+    /// Single shared O(log n) binary search over sorted `[LyricLine]` used by app sync and widget timelines.
+    public static func resolveLineWindow(
+        in lyrics: [LyricLine],
+        at time: TimeInterval
+    ) -> (index: Int?, previous: String, current: String, next: String) {
+        guard !lyrics.isEmpty else { return (nil, "", "", "") }
+        let safeTime = max(0, time)
+
+        if safeTime < lyrics[0].time {
+            return (nil, "", "", lyrics[0].text)
+        }
+
+        var low = 0
+        var high = lyrics.count - 1
+        var active = 0
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if lyrics[mid].time <= safeTime {
+                active = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+
+        let prev = active > 0 ? lyrics[active - 1].text : ""
+        let curr = lyrics[active].text
+        let next = active + 1 < lyrics.count ? lyrics[active + 1].text : ""
+        return (active, prev, curr, next)
+    }
+}
+
 // MARK: - ActivityKit Attributes
 
 public nonisolated struct KaraokeAttributes: Sendable {
@@ -70,7 +262,6 @@ public nonisolated struct KaraokeAttributes: Sendable {
         public var fontScale: Double
         public var maxVisibleLines: Int
         /// Effective wall-clock date when track time `0:00` started (nil when paused/idle).
-        /// Enables system-rendered live progress bars inside the Live Activity even when suspended.
         public var playbackStartDate: Date?
         public var trackDuration: TimeInterval
 
@@ -136,17 +327,21 @@ public nonisolated struct KaraokeDisplaySettings: Codable, Hashable, Sendable {
     /// Sync buffer adjustment in milliseconds (-3000...+3000).
     /// Positive shifts lyrics earlier (fixes lyrics arriving late); negative delays lyrics.
     public var syncOffsetMs: Int
+    /// Pacing mode for CarPlay Live Activity & Widget (`verseChunks` recommended for long drives).
+    public var pacingMode: LyricPacingMode
 
     public init(
         fontScale: Double = 1.0,
         lineCount: Int = 2,
         previewAppearance: PreviewAppearance = .dark,
-        syncOffsetMs: Int = 0
+        syncOffsetMs: Int = 0,
+        pacingMode: LyricPacingMode = .verseChunks
     ) {
         self.fontScale = min(max(fontScale, 0.85), 1.45)
         self.lineCount = min(max(lineCount, 1), 3)
         self.previewAppearance = previewAppearance
         self.syncOffsetMs = min(max(syncOffsetMs, -3000), 3000)
+        self.pacingMode = pacingMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -155,11 +350,13 @@ public nonisolated struct KaraokeDisplaySettings: Codable, Hashable, Sendable {
         let rawLines = try container.decodeIfPresent(Int.self, forKey: .lineCount) ?? 2
         let rawTheme = try container.decodeIfPresent(PreviewAppearance.self, forKey: .previewAppearance) ?? .dark
         let rawOffset = try container.decodeIfPresent(Int.self, forKey: .syncOffsetMs) ?? 0
+        let rawPacing = try container.decodeIfPresent(LyricPacingMode.self, forKey: .pacingMode) ?? .verseChunks
         self.init(
             fontScale: rawScale,
             lineCount: rawLines,
             previewAppearance: rawTheme,
-            syncOffsetMs: rawOffset
+            syncOffsetMs: rawOffset,
+            pacingMode: rawPacing
         )
     }
 
@@ -178,7 +375,6 @@ public nonisolated struct KaraokePlaybackSnapshot: Codable, Hashable, Sendable {
     public var nextLine: String
     public var isPlaying: Bool
     /// Effective wall-clock date corresponding to track time `0:00` (already incorporates `syncOffsetMs`).
-    /// Widgets compute every future lyric line's exact display date as `playbackStartDate + line.time`.
     public var playbackStartDate: Date?
     public var playbackTime: TimeInterval
     public var updatedAt: Date
@@ -224,7 +420,6 @@ public nonisolated struct KaraokePlaybackSnapshot: Codable, Hashable, Sendable {
         }
     }
 
-    /// Resolves the canonical wall-clock start date for track `t = 0:00` when playing.
     public var resolvedPlaybackStartDate: Date? {
         guard isPlaying else { return nil }
         return playbackStartDate ?? updatedAt.addingTimeInterval(-playbackTime)

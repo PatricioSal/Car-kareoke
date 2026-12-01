@@ -3,9 +3,9 @@
 //  Car kareoke
 //
 //  Streamlined coordinator connecting Apple Music, Spotify, LRCLIB/Musixmatch
-//  synced lyrics lookup, LyricSyncEngine (playbackStartDate + elapsed + ms buffer),
-//  single-session LiveActivityManager, App Group persistence, and budget-safe
-//  WidgetKit timeline reloads. Uses NO silent audio.
+//  synced lyrics lookup, One-Fetch Timeline with clean Pause/Resume,
+//  LyricChunker budget-friendly CarPlay pacing, single-session LiveActivityManager,
+//  App Group persistence, and single-reload-per-song WidgetKit timelines.
 //
 
 import Combine
@@ -32,6 +32,7 @@ public final class KaraokeAppModel: ObservableObject {
     @Published public private(set) var externalTrack: ExternalTrackInfo?
     @Published public private(set) var isFetchingLyrics: Bool = false
     @Published public private(set) var isResyncing: Bool = false
+    @Published public private(set) var isManuallyPaused: Bool = false
     @Published public private(set) var lastResyncDate: Date?
     @Published public private(set) var lyricsSourceNote: String = ""
     @Published public private(set) var widgetReloadCount: Int = 0
@@ -50,22 +51,27 @@ public final class KaraokeAppModel: ObservableObject {
             UserDefaults.standard.set(lyricsProviderPreference.rawValue, forKey: Self.providerPrefKey)
         }
     }
-    @Published public var musixmatchAPIKey: String {
-        didSet {
-            KeychainStore.save(musixmatchAPIKey, for: .musixmatchAPIKey)
-        }
-    }
+    @Published public var musixmatchAPIKey: String
 
     public let syncEngine = LyricSyncEngine()
     public let liveActivityManager = LiveActivityManager()
     public let appleMusicMonitor = AppleMusicMonitor()
-    public let spotifyClient = SpotifyClient()
+    public let spotifyClient: SpotifyClient
     public let lyricsService = LyricsLookupService()
 
     private let store: SharedKaraokeStore
     private var cancellables: Set<AnyCancellable> = []
     private var lastFetchedTrackKey: String?
     private var lyricsFetchTask: Task<Void, Never>?
+    private var settingsPublishTask: Task<Void, Never>?
+
+    // Cached verse chunks for the active song (computed once per song / lineCount change)
+    private var currentChunks: [LyricChunk] = []
+    private var lastPushedLiveActivityChunkID: Int?
+
+    // Manual Pause / Resume state so the user can freeze & resume the lyric timeline anytime
+    private var manualPausedProgress: TimeInterval = 0
+    private var manualResumeStartDate: Date?
 
     #if canImport(UIKit)
     private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
@@ -76,8 +82,12 @@ public final class KaraokeAppModel: ObservableObject {
     private static let providerPrefKey = "carkaraoke.lyricsProviderPreference.v1"
     private static let keepAwakePrefKey = "carkaraoke.keepScreenAwake.v1"
 
-    public init(store: SharedKaraokeStore = .shared) {
+    public init(
+        store: SharedKaraokeStore = .shared,
+        spotifyClient: SpotifyClient? = nil
+    ) {
         self.store = store
+        self.spotifyClient = spotifyClient ?? SpotifyClient()
         self.settings = store.loadDisplaySettings()
         self.keepScreenAwake = UserDefaults.standard.bool(forKey: Self.keepAwakePrefKey)
 
@@ -96,12 +106,14 @@ public final class KaraokeAppModel: ObservableObject {
         // Auto-resume Apple Music or Spotify monitoring if already authorized.
         if appleMusicMonitor.isAuthorized {
             followAppleMusic(switchToPlayer: false)
-        } else if spotifyClient.isConnected {
+        } else if self.spotifyClient.isConnected {
             followSpotify(switchToPlayer: false)
         }
     }
 
     deinit {
+        settingsPublishTask?.cancel()
+        lyricsFetchTask?.cancel()
         #if canImport(UIKit)
         if let observer = backgroundObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -112,19 +124,31 @@ public final class KaraokeAppModel: ObservableObject {
         #endif
     }
 
+    public func saveMusixmatchAPIKey() {
+        KeychainStore.save(musixmatchAPIKey, for: .musixmatchAPIKey)
+    }
+
     // MARK: - Playback Time (Computed from Playback Start Timestamp + Elapsed)
 
     public var isCurrentlyPlaying: Bool {
-        externalTrack?.isPlaying ?? false
+        guard !isManuallyPaused else { return false }
+        return externalTrack?.isPlaying ?? false
     }
 
     public var currentDuration: TimeInterval {
         max(externalTrack?.duration ?? currentSong?.duration ?? 180.0, 1.0)
     }
 
-    /// Raw playback position computed from `playbackStartDate + elapsed` (Spotify)
-    /// or `MPMusicPlayerController.systemMusicPlayer.currentPlaybackTime` (Apple Music).
+    /// Raw playback position computed from `playbackStartDate + elapsed` (Spotify),
+    /// manual resume anchor, or `MPMusicPlayerController` (Apple Music).
     public var rawPlaybackTime: TimeInterval {
+        if isManuallyPaused {
+            return min(max(0, manualPausedProgress - settings.syncOffsetSeconds), currentDuration)
+        }
+        if let resumeStart = manualResumeStartDate {
+            let elapsed = max(0, Date().timeIntervalSince(resumeStart))
+            return min(max(0, elapsed - settings.syncOffsetSeconds), currentDuration)
+        }
         switch activeSource {
         case .appleMusic:
             return appleMusicMonitor.currentPlaybackTime
@@ -137,14 +161,24 @@ public final class KaraokeAppModel: ObservableObject {
 
     /// Playback position adjusted by the user's sync buffer (`syncOffsetMs`).
     public var adjustedPlaybackTime: TimeInterval {
-        max(0, rawPlaybackTime + settings.syncOffsetSeconds)
+        if isManuallyPaused {
+            return min(max(0, manualPausedProgress), currentDuration)
+        }
+        if let resumeStart = manualResumeStartDate {
+            return min(max(0, Date().timeIntervalSince(resumeStart)), currentDuration)
+        }
+        return max(0, rawPlaybackTime + settings.syncOffsetSeconds)
     }
 
     /// Effective wall-clock date corresponding to track `0:00` (already shifted by `syncOffsetMs`),
     /// shared with both the CarPlay Widget timeline and the Live Activity progress bar.
     public var effectivePlaybackStartDate: Date? {
         guard isCurrentlyPlaying else { return nil }
-        if activeSource == .spotify, let start = externalTrack?.effectiveStartDate(syncOffsetSeconds: settings.syncOffsetSeconds) {
+        if let resumeStart = manualResumeStartDate {
+            return resumeStart
+        }
+        if activeSource == .spotify,
+           let start = externalTrack?.effectiveStartDate(syncOffsetSeconds: settings.syncOffsetSeconds) {
             return start
         }
         return Date().addingTimeInterval(-adjustedPlaybackTime)
@@ -174,13 +208,14 @@ public final class KaraokeAppModel: ObservableObject {
         spotifyClient.stopMonitoring()
         syncEngine.stopSyncing()
         lyricsFetchTask?.cancel()
+        resetManualPauseState()
         lastFetchedTrackKey = nil
+        lastPushedLiveActivityChunkID = nil
+        currentChunks = []
         activeSource = .appleMusic
         lyricsSourceNote = "Listening for Apple Music…"
         applyIdleTimerSetting()
 
-        // Start the persistent Live Activity while foregrounded so subsequent updates
-        // reuse the active session cleanly.
         liveActivityManager.ensureRunning(with: buildStandbyContentState(source: .appleMusic))
         appleMusicMonitor.startMonitoring()
 
@@ -206,7 +241,10 @@ public final class KaraokeAppModel: ObservableObject {
         appleMusicMonitor.stopMonitoring()
         syncEngine.stopSyncing()
         lyricsFetchTask?.cancel()
+        resetManualPauseState()
         lastFetchedTrackKey = nil
+        lastPushedLiveActivityChunkID = nil
+        currentChunks = []
         activeSource = .spotify
         lyricsSourceNote = "Checking Spotify playback…"
         applyIdleTimerSetting()
@@ -224,22 +262,50 @@ public final class KaraokeAppModel: ObservableObject {
         spotifyClient.stopMonitoring()
         endBackgroundGraceTask()
         lyricsFetchTask?.cancel()
+        resetManualPauseState()
         syncEngine.reset()
         liveActivityManager.stop()
         activeSource = nil
         externalTrack = nil
         currentSong = nil
+        currentChunks = []
         lastFetchedTrackKey = nil
+        lastPushedLiveActivityChunkID = nil
         isFetchingLyrics = false
         lyricsSourceNote = ""
         applyIdleTimerSetting()
         persistSnapshot(reloadWidget: true)
     }
 
-    // MARK: - Manual Resync & Sync Buffer
+    // MARK: - Clean Pause / Resume & Manual Resync
+
+    /// Lets the user freeze the lyric timeline immediately on Pause and continue
+    /// from that exact position on Resume—pushing one clean update to Live Activity & Widget.
+    public func toggleManualPause() {
+        guard let song = currentSong, let source = activeSource else { return }
+
+        if isManuallyPaused {
+            // Resume cleanly from `manualPausedProgress`
+            isManuallyPaused = false
+            manualResumeStartDate = Date().addingTimeInterval(-manualPausedProgress)
+            syncEngine.update(for: manualPausedProgress, forceNotify: false)
+            startExternalSyncTimer(for: source)
+            pushLiveActivity(for: song, forceImmediate: true)
+            persistSnapshot(reloadWidget: true)
+        } else {
+            // Freeze cleanly at the current adjusted playback time
+            manualPausedProgress = adjustedPlaybackTime
+            manualResumeStartDate = nil
+            isManuallyPaused = true
+            syncEngine.stopSyncing()
+            syncEngine.update(for: manualPausedProgress, forceNotify: false)
+            pushLiveActivity(for: song, forceImmediate: true)
+            persistSnapshot(reloadWidget: true)
+        }
+    }
 
     /// Immediately re-queries Apple Music or Spotify, anchors `playbackStartDate`,
-    /// applies `syncOffsetMs`, snaps the lyric line, and refreshes Live Activity + CarPlay Widget.
+    /// clears any manual pause override, applies `syncOffsetMs`, and refreshes Live Activity + Widget.
     public func resyncNow() async {
         guard let source = activeSource else {
             reloadWidgetTimeline()
@@ -248,6 +314,8 @@ public final class KaraokeAppModel: ObservableObject {
 
         isResyncing = true
         defer { isResyncing = false }
+
+        resetManualPauseState()
 
         switch source {
         case .appleMusic:
@@ -260,7 +328,10 @@ public final class KaraokeAppModel: ObservableObject {
         syncEngine.update(for: snappedTime, forceNotify: true)
 
         if let song = currentSong {
-            liveActivityManager.ensureRunning(with: buildContentState(for: song))
+            if isCurrentlyPlaying {
+                startExternalSyncTimer(for: source)
+            }
+            pushLiveActivity(for: song, forceImmediate: true, ensureActive: true)
         } else {
             liveActivityManager.ensureRunning(with: buildStandbyContentState(source: source))
         }
@@ -269,27 +340,46 @@ public final class KaraokeAppModel: ObservableObject {
         persistSnapshot(reloadWidget: true)
     }
 
-    /// Updates typography, line count, preview theme, or ms sync buffer immediately.
-    public func updateSettings(_ newSettings: KaraokeDisplaySettings) {
+    /// Updates typography, line count, pacing mode, preview theme, or ms sync buffer.
+    /// Pass `immediate: false` from continuous sliders to debounce widget reloads and Live Activity pushes.
+    public func updateSettings(_ newSettings: KaraokeDisplaySettings, immediate: Bool = true) {
         let clamped = KaraokeDisplaySettings(
             fontScale: newSettings.fontScale,
             lineCount: newSettings.lineCount,
             previewAppearance: newSettings.previewAppearance,
-            syncOffsetMs: newSettings.syncOffsetMs
+            syncOffsetMs: newSettings.syncOffsetMs,
+            pacingMode: newSettings.pacingMode
         )
         let offsetChanged = clamped.syncOffsetMs != settings.syncOffsetMs
+        let pacingChanged = clamped.pacingMode != settings.pacingMode
+
         settings = clamped
-        store.saveDisplaySettings(clamped)
+
+        if pacingChanged, let song = currentSong {
+            rebuildChunks(for: song)
+        }
 
         if offsetChanged, activeSource != nil {
             syncEngine.update(for: adjustedPlaybackTime, forceNotify: true)
         }
 
+        settingsPublishTask?.cancel()
+        if immediate {
+            settingsPublishTask = nil
+            publishSettingsChanges(clamped)
+        } else {
+            settingsPublishTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 400_000_000)
+                guard !Task.isCancelled, let self else { return }
+                self.publishSettingsChanges(self.settings)
+            }
+        }
+    }
+
+    private func publishSettingsChanges(_ clamped: KaraokeDisplaySettings) {
+        store.saveDisplaySettings(clamped)
         if let song = currentSong, liveActivityManager.isActive {
-            liveActivityManager.updateIfNeeded(
-                state: buildContentState(for: song),
-                forceImmediate: true
-            )
+            pushLiveActivity(for: song, forceImmediate: true)
         }
         persistSnapshot(reloadWidget: true)
     }
@@ -336,13 +426,11 @@ public final class KaraokeAppModel: ObservableObject {
 
     private func handleDidEnterBackground() {
         guard activeSource != nil else { return }
-        // Push one fresh snapshot with canonical `playbackStartDate` right as we background
-        // so the Widget's pre-scheduled full-song timeline is anchored accurately.
+        // Push one fresh snapshot anchored to `playbackStartDate` right as we background
+        // so the CarPlay Widget's pre-scheduled verse-chunk timeline advances accurately.
         persistSnapshot(reloadWidget: true)
 
         #if canImport(UIKit)
-        // Request Apple's legitimate short background execution window (~25–30s)
-        // to let in-flight lyric fetches and immediate line transitions finish cleanly.
         endBackgroundGraceTask()
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "CarKaraokeLiveSync") { [weak self] in
             Task { @MainActor in
@@ -357,11 +445,11 @@ public final class KaraokeAppModel: ObservableObject {
         applyIdleTimerSetting()
 
         guard activeSource != nil else { return }
-        // Immediately compute the exact current line from `playbackStartDate + elapsed`,
-        // then confirm with Spotify / Apple Music in case the track changed while suspended.
-        syncEngine.update(for: adjustedPlaybackTime, forceNotify: true)
-        Task {
-            await resyncNow()
+        if !isManuallyPaused {
+            syncEngine.update(for: adjustedPlaybackTime, forceNotify: true)
+            Task {
+                await resyncNow()
+            }
         }
     }
 
@@ -379,15 +467,25 @@ public final class KaraokeAppModel: ObservableObject {
         #endif
     }
 
+    private func resetManualPauseState() {
+        isManuallyPaused = false
+        manualPausedProgress = 0
+        manualResumeStartDate = nil
+    }
+
     // MARK: - External Track Sync Handling
 
-    private func handleExternalTrackUpdate(_ track: ExternalTrackInfo?) {
+    internal func handleExternalTrackUpdate(_ track: ExternalTrackInfo?) {
         guard let source = activeSource else { return }
 
         let previousTrack = externalTrack
         externalTrack = track
 
         guard let track else {
+            resetManualPauseState()
+            lastFetchedTrackKey = nil
+            lastPushedLiveActivityChunkID = nil
+            currentChunks = []
             syncEngine.stopSyncing()
             if previousTrack != nil {
                 liveActivityManager.updateIfNeeded(
@@ -399,16 +497,26 @@ public final class KaraokeAppModel: ObservableObject {
             return
         }
 
-        // Track changed -> fetch synced lyrics automatically.
+        // Track changed -> pull ALL lyrics once for the new song and build chunks.
         if track.trackKey != lastFetchedTrackKey {
+            resetManualPauseState()
             lastFetchedTrackKey = track.trackKey
             fetchLyricsForExternalTrack(track)
             return
         }
 
+        // If the streaming app itself paused or resumed, honor it automatically.
+        let playStateChanged = previousTrack?.isPlaying != track.isPlaying
+        if playStateChanged {
+            resetManualPauseState()
+        }
+
+        if isManuallyPaused {
+            return
+        }
+
         let liveAdjusted = adjustedPlaybackTime
         let drift = abs(liveAdjusted - syncEngine.currentTime)
-        let playStateChanged = previousTrack?.isPlaying != track.isPlaying
 
         if track.isPlaying {
             startExternalSyncTimer(for: source)
@@ -418,10 +526,10 @@ public final class KaraokeAppModel: ObservableObject {
         }
 
         // Only reload WidgetKit on actual play/pause transitions or significant seeks (> 2.5s)
-        // so we preserve WidgetKit's daily budget (~40–70 reloads/24h).
-        if playStateChanged || drift > 2.5 {
+        // so we preserve WidgetKit's 40–70/day budget.
+        if playStateChanged || (manualResumeStartDate == nil && drift > 2.5) {
             if let song = currentSong {
-                liveActivityManager.ensureRunning(with: buildContentState(for: song))
+                pushLiveActivity(for: song, forceImmediate: true, ensureActive: true)
             }
             persistSnapshot(reloadWidget: true)
         }
@@ -431,6 +539,8 @@ public final class KaraokeAppModel: ObservableObject {
         lyricsFetchTask?.cancel()
         isFetchingLyrics = true
         lyricsSourceNote = "Fetching lyrics…"
+        currentChunks = []
+        lastPushedLiveActivityChunkID = nil
 
         let placeholderSong = Song(
             title: track.title,
@@ -442,6 +552,7 @@ public final class KaraokeAppModel: ObservableObject {
         syncEngine.load(lyrics: [], at: adjustedPlaybackTime)
         liveActivityManager.ensureRunning(with: buildContentState(for: placeholderSong))
 
+        saveMusixmatchAPIKey()
         let preference = lyricsProviderPreference
         let apiKey = musixmatchAPIKey
 
@@ -467,15 +578,16 @@ public final class KaraokeAppModel: ObservableObject {
 
                 self.isFetchingLyrics = false
                 self.currentSong = loadedSong
-                self.lyricsSourceNote = "\(result.providerName) • \(result.lines.count) lines"
+                self.rebuildChunks(for: loadedSong)
+                self.lyricsSourceNote = "\(result.providerName) • \(result.lines.count) lines (\(self.currentChunks.count) chunks)"
 
                 self.syncEngine.load(lyrics: loadedSong.lyrics, at: self.adjustedPlaybackTime)
-                if self.externalTrack?.isPlaying == true {
+                if self.isCurrentlyPlaying {
                     self.startExternalSyncTimer(for: track.source)
                 }
 
-                self.liveActivityManager.ensureRunning(with: self.buildContentState(for: loadedSong))
-                // Single widget timeline reload per song: the widget pre-schedules all upcoming lines.
+                self.pushLiveActivity(for: loadedSong, forceImmediate: true, ensureActive: true)
+                // Single widget timeline reload per song: the widget schedules all upcoming chunks.
                 self.persistSnapshot(reloadWidget: true)
             } catch {
                 guard !Task.isCancelled, self.lastFetchedTrackKey == track.trackKey else { return }
@@ -492,9 +604,27 @@ public final class KaraokeAppModel: ObservableObject {
         }
     }
 
+    private func rebuildChunks(for song: Song) {
+        // 2-line chunks ensure every line stays visible on compact 2-line CarPlay tiles;
+        // 3-line surfaces show the previous chunk's trailing line in `previousLine`.
+        currentChunks = LyricChunker.buildChunks(
+            from: song.lyrics,
+            minSpacing: 8.0,
+            maxLinesPerChunk: 2
+        )
+        lastPushedLiveActivityChunkID = nil
+    }
+
     private func startExternalSyncTimer(for source: PlaybackSource) {
-        syncEngine.startSyncing { [weak self] in
+        // Uses `ensureSyncing` to avoid recreating DispatchSourceTimer on every poll!
+        syncEngine.ensureSyncing { [weak self] in
             guard let self else { return 0 }
+            if self.isManuallyPaused {
+                return self.manualPausedProgress
+            }
+            if let resumeStart = self.manualResumeStartDate {
+                return min(max(0, Date().timeIntervalSince(resumeStart)), self.currentDuration)
+            }
             let baseTime: TimeInterval
             switch source {
             case .appleMusic:
@@ -506,12 +636,11 @@ public final class KaraokeAppModel: ObservableObject {
         }
     }
 
-    // MARK: - Wiring & Persistence
+    // MARK: - Wiring & Budget-Aware Live Activity Updates
 
     private func wireCallbacks() {
-        syncEngine.objectWillChange
-            .sink { [weak self] _ in self?.objectWillChange.send() }
-            .store(in: &cancellables)
+        // Do not forward `syncEngine.objectWillChange`: PlayerView observes `syncEngine` directly
+        // so Settings and Connect tabs never redraw while playback ticks.
         liveActivityManager.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -532,13 +661,43 @@ public final class KaraokeAppModel: ObservableObject {
             self.handleExternalTrackUpdate(track)
         }
 
-        // Fires ONLY when the active lyric line changes.
-        // Never reload WidgetKit here—the widget advances from its pre-scheduled timeline
-        // anchored to `playbackStartDate`, preserving WidgetKit's daily budget.
+        spotifyClient.onSessionExpired = { [weak self] message in
+            guard let self, self.activeSource == .spotify else { return }
+            self.syncEngine.stopSyncing()
+            self.lyricsSourceNote = message
+            self.alertMessage = message
+        }
+
+        // Fires only when the active lyric line changes; never rewrites App Group UserDefaults here
+        // since the widget already computes lines from `playbackStartDate` saved once per song/seek/pause.
         syncEngine.onWindowChange = { [weak self] _ in
             guard let self, let song = self.currentSong else { return }
-            self.persistSnapshot(reloadWidget: false)
-            self.liveActivityManager.updateIfNeeded(state: self.buildContentState(for: song))
+            self.pushLiveActivity(for: song, forceImmediate: false)
+        }
+    }
+
+    private func pushLiveActivity(
+        for song: Song,
+        forceImmediate: Bool,
+        ensureActive: Bool = false
+    ) {
+        if settings.pacingMode == .verseChunks, !currentChunks.isEmpty, !forceImmediate {
+            let resolved = LyricChunker.resolveChunk(in: currentChunks, at: adjustedPlaybackTime)
+            let chunkID = resolved.chunk?.id
+            // In Verse Chunks mode, only push to ActivityKit when entering a NEW chunk (~every 8–12s),
+            // cutting 30-minute Live Activity updates by 3–4× so iOS never throttles mid-drive.
+            guard chunkID != lastPushedLiveActivityChunkID else { return }
+            lastPushedLiveActivityChunkID = chunkID
+        } else if settings.pacingMode == .verseChunks, !currentChunks.isEmpty {
+            let resolved = LyricChunker.resolveChunk(in: currentChunks, at: adjustedPlaybackTime)
+            lastPushedLiveActivityChunkID = resolved.chunk?.id
+        }
+
+        let state = buildContentState(for: song)
+        if ensureActive {
+            liveActivityManager.ensureRunning(with: state)
+        } else {
+            liveActivityManager.updateIfNeeded(state: state, forceImmediate: forceImmediate)
         }
     }
 
@@ -558,14 +717,44 @@ public final class KaraokeAppModel: ObservableObject {
     }
 
     private func buildContentState(for song: Song) -> KaraokeAttributes.ContentState {
-        let activeLine: String
         if isFetchingLyrics {
-            activeLine = "Loading synced lyrics…"
-        } else if syncEngine.currentLine.isEmpty {
-            activeLine = syncEngine.nextLine.isEmpty ? song.title : "♪  \(syncEngine.nextLine)"
-        } else {
-            activeLine = syncEngine.currentLine
+            return KaraokeAttributes.ContentState(
+                previousLine: "",
+                currentLine: "Loading synced lyrics…",
+                nextLine: "",
+                songTitle: song.title,
+                artist: song.artist,
+                isPlaying: isCurrentlyPlaying,
+                fontScale: settings.fontScale,
+                maxVisibleLines: settings.lineCount,
+                playbackStartDate: effectivePlaybackStartDate,
+                trackDuration: currentDuration
+            )
         }
+
+        if settings.pacingMode == .verseChunks, !currentChunks.isEmpty {
+            let lines = LyricChunker.displayLines(
+                in: currentChunks,
+                at: adjustedPlaybackTime,
+                fallbackTitle: song.title
+            )
+            return KaraokeAttributes.ContentState(
+                previousLine: lines.previous,
+                currentLine: lines.current,
+                nextLine: lines.next,
+                songTitle: song.title,
+                artist: song.artist,
+                isPlaying: isCurrentlyPlaying,
+                fontScale: settings.fontScale,
+                maxVisibleLines: settings.lineCount,
+                playbackStartDate: effectivePlaybackStartDate,
+                trackDuration: currentDuration
+            )
+        }
+
+        let activeLine = syncEngine.currentLine.isEmpty
+            ? (syncEngine.nextLine.isEmpty ? song.title : "♪  \(syncEngine.nextLine)")
+            : syncEngine.currentLine
 
         return KaraokeAttributes.ContentState(
             previousLine: syncEngine.previousLine,

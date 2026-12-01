@@ -13,7 +13,7 @@ struct ContentView: View {
 
     var body: some View {
         TabView(selection: $model.selectedTab) {
-            PlayerView()
+            PlayerView(syncEngine: model.syncEngine)
                 .tabItem {
                     Label("Sing", systemImage: "music.mic")
                 }
@@ -25,13 +25,13 @@ struct ContentView: View {
                 }
                 .tag(AppTab.connect)
 
-            SettingsView()
+            SettingsView(syncEngine: model.syncEngine)
                 .tabItem {
                     Label("Settings", systemImage: "slider.horizontal.3")
                 }
                 .tag(AppTab.settings)
         }
-        .tint(KaraokeTheme.sunsetGold)
+        .tint(KaraokeTheme.amber)
         .preferredColorScheme(.dark)
         .alert(
             "CarKaraoke",

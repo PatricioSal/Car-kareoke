@@ -9,6 +9,7 @@
 //  unsynced lyrics are available.
 //
 
+import CryptoKit
 import Foundation
 
 public nonisolated enum LyricsLookupError: LocalizedError, Sendable {
@@ -50,7 +51,12 @@ public nonisolated final class LyricsLookupService: Sendable {
             throw LyricsLookupError.invalidQuery
         }
 
-        let cacheKey = Self.makeCacheKey(title: cleanTitle, artist: cleanArtist)
+        let cacheKey = Self.makeCacheKey(
+            title: cleanTitle,
+            artist: cleanArtist,
+            duration: duration,
+            preference: preference
+        )
         if let cached = loadCachedResult(forKey: cacheKey) {
             return cached
         }
@@ -376,13 +382,22 @@ public nonisolated final class LyricsLookupService: Sendable {
         let isTimeSynced: Bool
     }
 
-    private static func makeCacheKey(title: String, artist: String) -> String {
-        let raw = "\(title.lowercased())_\(artist.lowercased())"
+    public static func makeCacheKey(
+        title: String,
+        artist: String,
+        duration: TimeInterval? = nil,
+        preference: LyricsProviderPreference = .lrclibOnly
+    ) -> String {
+        let durationBucket = duration.map { Int(($0 / 10.0).rounded()) } ?? 0
+        let raw = "\(preference.rawValue)|\(durationBucket)|\(title.lowercased())|\(artist.lowercased())"
+        let digest = SHA256.hash(data: Data(raw.utf8))
+        let hashSuffix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "_-"))
-        return raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
+        let slug = "\(title.lowercased())_\(artist.lowercased())".unicodeScalars
+            .map { allowed.contains($0) ? Character($0) : "_" }
             .reduce(into: "") { $0.append($1) }
-            .prefix(96)
-            .description
+            .prefix(48)
+        return "\(slug)_\(hashSuffix)"
     }
 
     private func cacheFileURL(forKey key: String) -> URL {

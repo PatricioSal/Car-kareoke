@@ -4,7 +4,8 @@
 //
 //  Connects to Spotify using OAuth 2.0 PKCE via ASWebAuthenticationSession
 //  (no third-party SDK or client secret required), stores tokens in Keychain,
-//  auto-refreshes expired tokens, and polls /v1/me/player/currently-playing.
+//  auto-refreshes expired tokens, debounces transient 204 handoffs, and anchors
+//  playback to `playbackStartDate + elapsed` with low-frequency (8s) state polling.
 //
 
 import AuthenticationServices
@@ -49,23 +50,28 @@ public final class SpotifyClient: NSObject, ObservableObject {
     public static let redirectURI = "carkaraoke://spotify-callback"
     private static let scopes = "user-read-currently-playing user-read-playback-state"
 
-    @Published public var clientID: String {
-        didSet {
-            KeychainStore.save(clientID, for: .spotifyClientID)
-        }
-    }
+    /// Low-frequency state-check interval: `playbackStartDate + elapsed` drives lyrics locally,
+    /// so we only poll Spotify every 8s to detect track changes, pauses, resumes, or seeks.
+    public static let activePollInterval: TimeInterval = 8.0
+    public static let pausedPollInterval: TimeInterval = 6.0
+
+    @Published public var clientID: String
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var isMonitoring: Bool = false
     @Published public private(set) var latestTrack: ExternalTrackInfo?
     @Published public private(set) var statusMessage: String = "Not connected to Spotify"
 
     public var onTrackUpdate: ((ExternalTrackInfo?) -> Void)?
+    public var onSessionExpired: ((String) -> Void)?
 
     private var accessToken: String?
     private var refreshToken: String?
     private var tokenExpiry: Date?
     private var authSession: ASWebAuthenticationSession?
     private var pollTask: Task<Void, Never>?
+    private var inFlightPollTask: Task<Double, Never>?
+    private var inFlightRefreshTask: Task<Void, Error>?
+    private var consecutiveEmptyPolls: Int = 0
     private let session: URLSession
 
     public init(session: URLSession = .shared) {
@@ -77,13 +83,16 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
     deinit {
         pollTask?.cancel()
+        inFlightPollTask?.cancel()
+        inFlightRefreshTask?.cancel()
+    }
+
+    /// Persists `clientID` to Keychain on submit / sign-in rather than every keystroke.
+    public func saveClientID() {
+        KeychainStore.save(clientID, for: .spotifyClientID)
     }
 
     // MARK: - Current Playback Time (Computed from Playback Start Timestamp + Elapsed)
-
-    public var playbackStartDate: Date? {
-        latestTrack?.playbackStartDate
-    }
 
     public var currentPlaybackTime: TimeInterval {
         latestTrack?.estimatedCurrentTime() ?? 0
@@ -92,6 +101,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
     // MARK: - OAuth 2.0 PKCE Connect & Disconnect
 
     public func connectWithOAuth() async throws {
+        saveClientID()
         let trimmedClientID = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedClientID.isEmpty else {
             throw SpotifyError.missingClientID
@@ -129,7 +139,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
     }
 
     /// Allows pasting a temporary Spotify Bearer token (e.g., from Spotify Web API Console) for rapid testing.
-    public func saveManualAccessToken(_ token: String) {
+    public func saveManualAccessToken(_ token: String, expiresIn: TimeInterval = 3500) {
         let cleaned = token
             .replacingOccurrences(of: "Bearer ", with: "", options: .caseInsensitive)
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -137,7 +147,8 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
         accessToken = cleaned
         refreshToken = nil
-        tokenExpiry = Date().addingTimeInterval(3500)
+        tokenExpiry = Date().addingTimeInterval(expiresIn)
+        consecutiveEmptyPolls = 0
         KeychainStore.save(cleaned, for: .spotifyAccessToken)
         KeychainStore.delete(.spotifyRefreshToken)
         KeychainStore.save(String(tokenExpiry!.timeIntervalSince1970), for: .spotifyTokenExpiry)
@@ -147,18 +158,13 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
     public func disconnect() {
         stopMonitoring()
-        accessToken = nil
-        refreshToken = nil
-        tokenExpiry = nil
+        clearAuthTokens()
         latestTrack = nil
-        isConnected = false
-        KeychainStore.delete(.spotifyAccessToken)
-        KeychainStore.delete(.spotifyRefreshToken)
-        KeychainStore.delete(.spotifyTokenExpiry)
+        consecutiveEmptyPolls = 0
         statusMessage = "Disconnected from Spotify"
     }
 
-    // MARK: - Polling Currently Playing
+    // MARK: - Low-Frequency State Monitoring
 
     public func startMonitoring() {
         guard isConnected else {
@@ -167,13 +173,15 @@ public final class SpotifyClient: NSObject, ObservableObject {
         }
         stopMonitoring()
         isMonitoring = true
+        consecutiveEmptyPolls = 0
         statusMessage = "Checking Spotify playback…"
 
         pollTask = Task { [weak self] in
-            var nextDelaySeconds: Double = 3.5
+            var nextDelaySeconds: Double = Self.activePollInterval
             while !Task.isCancelled {
-                guard let self else { break }
+                guard let self, self.isConnected else { break }
                 nextDelaySeconds = await self.pollOnce()
+                if !self.isConnected || !self.isMonitoring { break }
                 let nanos = UInt64(max(1.5, nextDelaySeconds) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanos)
             }
@@ -186,8 +194,23 @@ public final class SpotifyClient: NSObject, ObservableObject {
         isMonitoring = false
     }
 
+    /// Coalesces overlapping polls (background loop + Resync) so only one HTTP request runs at a time.
     @discardableResult
     public func pollOnce() async -> Double {
+        if let existing = inFlightPollTask {
+            return await existing.value
+        }
+        let task = Task<Double, Never> { @MainActor [weak self] in
+            guard let self else { return Self.activePollInterval }
+            return await self.performPollOnce()
+        }
+        inFlightPollTask = task
+        let result = await task.value
+        inFlightPollTask = nil
+        return result
+    }
+
+    private func performPollOnce() async -> Double {
         do {
             let token = try await validAccessToken()
             var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/currently-playing")!)
@@ -201,16 +224,23 @@ public final class SpotifyClient: NSObject, ObservableObject {
             let halfRTT = max(0, responseReceivedAt.timeIntervalSince(requestStartedAt)) / 2.0
             let referenceDate = requestStartedAt.addingTimeInterval(halfRTT)
 
-            guard let http = response as? HTTPURLResponse else { return 4.0 }
+            guard let http = response as? HTTPURLResponse else { return Self.pausedPollInterval }
 
             switch http.statusCode {
             case 204:
+                consecutiveEmptyPolls += 1
+                // Debounce a single transient 204 (track transition / CarPlay Spotify Connect handoff)
+                // so the lyrics don't flash Standby or zero out mid-transition.
+                if consecutiveEmptyPolls == 1, latestTrack != nil {
+                    return 2.0
+                }
                 latestTrack = nil
                 statusMessage = "Nothing playing on Spotify right now"
                 onTrackUpdate?(nil)
-                return 4.5
+                return Self.pausedPollInterval
 
             case 200:
+                consecutiveEmptyPolls = 0
                 if let decoded = try Self.decodeCurrentlyPlaying(from: data, capturedAt: referenceDate) {
                     let stabilized = stabilizePlaybackStart(decoded, previous: latestTrack)
                     latestTrack = stabilized
@@ -218,36 +248,43 @@ public final class SpotifyClient: NSObject, ObservableObject {
                         ? "Following Spotify: \(stabilized.title)"
                         : "Spotify paused: \(stabilized.title)"
                     onTrackUpdate?(stabilized)
-                    return stabilized.isPlaying ? 3.5 : 5.0
+                    return stabilized.isPlaying ? Self.activePollInterval : Self.pausedPollInterval
                 } else {
                     latestTrack = nil
                     statusMessage = "Unsupported Spotify item (podcast/ad)"
                     onTrackUpdate?(nil)
-                    return 5.0
+                    return Self.pausedPollInterval
                 }
 
             case 401:
-                // Try one automatic refresh before surfacing unauthorized.
                 if refreshToken != nil {
-                    try await refreshAccessToken()
-                    return 1.5
+                    do {
+                        try await refreshAccessToken()
+                        return 1.5
+                    } catch SpotifyError.unauthorized {
+                        handlePermanentAuthFailure()
+                        return 0
+                    }
                 }
-                isConnected = false
-                statusMessage = SpotifyError.unauthorized.localizedDescription
-                return 8.0
+                handlePermanentAuthFailure()
+                return 0
 
             case 429:
-                let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "6") ?? 6.0
+                let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "8") ?? 8.0
                 statusMessage = "Spotify rate limit — retrying in \(Int(retryAfter))s"
-                return max(retryAfter, 5.0)
+                return max(retryAfter, 6.0)
 
             default:
                 statusMessage = "Spotify API returned HTTP \(http.statusCode)"
-                return 6.0
+                return Self.activePollInterval
             }
+        } catch SpotifyError.unauthorized {
+            handlePermanentAuthFailure()
+            return 0
         } catch {
-            statusMessage = error.localizedDescription
-            return 6.0
+            // Transient network error (e.g. cellular drop while driving): preserve tokens & retry cleanly.
+            statusMessage = "Waiting for connection: \(error.localizedDescription)"
+            return Self.activePollInterval
         }
     }
 
@@ -335,7 +372,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
     // MARK: - Token Management & PKCE Helpers
 
-    private struct TokenResponseDTO: Decodable {
+    private nonisolated struct TokenResponseDTO: Decodable {
         let access_token: String
         let expires_in: Int
         let refresh_token: String?
@@ -367,7 +404,22 @@ public final class SpotifyClient: NSObject, ObservableObject {
         storeTokens(access: decoded.access_token, refresh: decoded.refresh_token, expiresIn: decoded.expires_in)
     }
 
+    /// Coalesces concurrent token refreshes so rotated Spotify refresh tokens are never sent twice.
     private func refreshAccessToken() async throws {
+        if let existing = inFlightRefreshTask {
+            try await existing.value
+            return
+        }
+        let task = Task<Void, Error> { @MainActor [weak self] in
+            guard let self else { throw SpotifyError.unauthorized }
+            try await self.performTokenRefresh()
+        }
+        inFlightRefreshTask = task
+        defer { inFlightRefreshTask = nil }
+        try await task.value
+    }
+
+    private func performTokenRefresh() async throws {
         guard let refreshToken, !refreshToken.isEmpty else {
             throw SpotifyError.unauthorized
         }
@@ -386,8 +438,17 @@ public final class SpotifyClient: NSObject, ObservableObject {
         ])
 
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+        guard let http = response as? HTTPURLResponse else {
+            throw URLError(.badServerResponse)
+        }
+
+        if http.statusCode == 400 || http.statusCode == 401 {
+            // Permanent refresh failure (revoked or invalid_grant).
             throw SpotifyError.unauthorized
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            throw SpotifyError.apiError(http.statusCode, "Temporary token refresh error")
         }
 
         let decoded = try JSONDecoder().decode(TokenResponseDTO.self, from: data)
@@ -399,19 +460,43 @@ public final class SpotifyClient: NSObject, ObservableObject {
     }
 
     private func validAccessToken() async throws -> String {
-        if let token = accessToken, let expiry = tokenExpiry, Date().addingTimeInterval(60) < expiry {
-            return token
+        if let token = accessToken {
+            if let expiry = tokenExpiry {
+                if Date().addingTimeInterval(60) < expiry {
+                    return token
+                }
+            } else {
+                return token
+            }
         }
+
         if refreshToken != nil {
             try await refreshAccessToken()
             if let refreshed = accessToken {
                 return refreshed
             }
         }
-        if let token = accessToken {
-            return token
-        }
+
+        // Never return an expired access token when no refresh token is available.
         throw SpotifyError.unauthorized
+    }
+
+    private func handlePermanentAuthFailure() {
+        stopMonitoring()
+        clearAuthTokens()
+        let message = SpotifyError.unauthorized.localizedDescription
+        statusMessage = message
+        onSessionExpired?(message)
+    }
+
+    private func clearAuthTokens() {
+        accessToken = nil
+        refreshToken = nil
+        tokenExpiry = nil
+        isConnected = false
+        KeychainStore.delete(.spotifyAccessToken)
+        KeychainStore.delete(.spotifyRefreshToken)
+        KeychainStore.delete(.spotifyTokenExpiry)
     }
 
     private func storeTokens(access: String, refresh: String?, expiresIn: Int) {
@@ -435,7 +520,18 @@ public final class SpotifyClient: NSObject, ObservableObject {
            let seconds = Double(rawExpiry) {
             tokenExpiry = Date(timeIntervalSince1970: seconds)
         }
-        isConnected = (accessToken != nil || refreshToken != nil)
+
+        // Don't mark connected if only an already-expired manual token exists without a refresh token.
+        if refreshToken != nil {
+            isConnected = true
+        } else if accessToken != nil, let expiry = tokenExpiry, Date() < expiry {
+            isConnected = true
+        } else if accessToken != nil, tokenExpiry == nil {
+            isConnected = true
+        } else {
+            clearAuthTokens()
+        }
+
         if isConnected {
             statusMessage = "Connected to Spotify"
         }

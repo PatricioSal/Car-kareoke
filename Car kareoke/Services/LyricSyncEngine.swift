@@ -52,6 +52,10 @@ public final class LyricSyncEngine: ObservableObject {
     private var lastEmittedWindow: LyricSyncWindow?
     private var syncTimer: DispatchSourceTimer?
 
+    public var isSyncing: Bool {
+        syncTimer != nil
+    }
+
     public init() {}
 
     deinit {
@@ -64,42 +68,12 @@ public final class LyricSyncEngine: ObservableObject {
         in lyrics: [LyricLine],
         at time: TimeInterval
     ) -> LyricSyncWindow {
-        guard !lyrics.isEmpty else { return .empty }
-
-        let safeTime = max(0, time)
-
-        if safeTime < lyrics[0].time {
-            return LyricSyncWindow(
-                currentIndex: nil,
-                previousLine: "",
-                currentLine: "",
-                nextLine: lyrics[0].text
-            )
-        }
-
-        var low = 0
-        var high = lyrics.count - 1
-        var activeIndex = 0
-
-        while low <= high {
-            let mid = low + (high - low) / 2
-            if lyrics[mid].time <= safeTime {
-                activeIndex = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-
-        let prev = activeIndex > 0 ? lyrics[activeIndex - 1].text : ""
-        let curr = lyrics[activeIndex].text
-        let next = activeIndex + 1 < lyrics.count ? lyrics[activeIndex + 1].text : ""
-
+        let resolved = LyricChunker.resolveLineWindow(in: lyrics, at: time)
         return LyricSyncWindow(
-            currentIndex: activeIndex,
-            previousLine: prev,
-            currentLine: curr,
-            nextLine: next
+            currentIndex: resolved.index,
+            previousLine: resolved.previous,
+            currentLine: resolved.current,
+            nextLine: resolved.next
         )
     }
 
@@ -109,6 +83,16 @@ public final class LyricSyncEngine: ObservableObject {
         self.lyrics = lyrics.sorted { $0.time < $1.time }
         self.lastEmittedWindow = nil
         update(for: initialTime, forceNotify: true)
+    }
+
+    /// Starts syncing if not already running; otherwise updates `timeProvider` in place
+    /// without tearing down and recreating the `DispatchSourceTimer`.
+    public func ensureSyncing(timeProvider: @escaping () -> TimeInterval) {
+        self.timeProvider = timeProvider
+        if syncTimer != nil {
+            return
+        }
+        startSyncing(timeProvider: timeProvider)
     }
 
     public func startSyncing(timeProvider: @escaping () -> TimeInterval) {
@@ -139,10 +123,15 @@ public final class LyricSyncEngine: ObservableObject {
     /// the line window changes (or `forceNotify` is true).
     @discardableResult
     public func update(for time: TimeInterval, forceNotify: Bool = false) -> LyricSyncWindow {
-        currentTime = max(0, time)
-        let window = Self.resolveWindow(in: lyrics, at: currentTime)
+        let clamped = max(0, time)
+        let window = Self.resolveWindow(in: lyrics, at: clamped)
 
         let changed = window != lastEmittedWindow
+        // Publish time at 2 Hz (or immediately on line change/force) instead of 10 Hz to avoid redraw churn.
+        if changed || forceNotify || Int((clamped * 2).rounded(.down)) != Int((currentTime * 2).rounded(.down)) {
+            currentTime = clamped
+        }
+
         if changed || forceNotify {
             currentLineIndex = window.currentIndex
             previousLine = window.previousLine

@@ -93,3 +93,4 @@ ModuleCache/
 .idea/
 .cursor/
 .gemini/
+graphify-out/

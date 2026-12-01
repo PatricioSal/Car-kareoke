@@ -3,9 +3,12 @@
 //  LyricsExtension
 //
 //  CarPlay Widget Screen & Home Screen WidgetKit widget (systemSmall / systemMedium).
-//  Builds a full-song, budget-friendly timeline directly from `playbackStartDate`
-//  (one timeline reload per song, policy `.never`, >= 2s spacing so chronod doesn't
-//  drop rapid entries or exhaust the 40–70/day WidgetKit budget).
+//  Pulls the full song once from the shared App Group and schedules a budget-friendly
+//  full-song timeline anchored to `playbackStartDate`:
+//   - Verse Chunks mode (default): ~15–22 cleanly spaced (~8–12s) 2–3-line blocks per song
+//     so CarPlay's `chronod` scheduler advances reliably even while the phone is locked.
+//   - Line-by-Line mode: spaced >= 2.5s between entries.
+//   - Policy `.never` so WidgetKit's 40–70/day reload budget is never wasted.
 //
 
 import SwiftUI
@@ -31,19 +34,17 @@ struct CarKaraokeWidgetEntry: TimelineEntry {
 struct CarKaraokeTimelineProvider: TimelineProvider {
     private let store = SharedKaraokeStore.shared
 
-    /// Minimum spacing between consecutive pre-scheduled widget timeline entries
-    /// so `chronod` does not penalize or coalesce sub-second lyric bursts.
-    private static let minimumEntrySpacing: TimeInterval = 2.0
-    private static let maxScheduledEntries = 120
+    private static let lineByLineMinSpacing: TimeInterval = 2.5
+    private static let maxScheduledEntries = 100
 
     func placeholder(in context: Context) -> CarKaraokeWidgetEntry {
         CarKaraokeWidgetEntry(
             date: Date(),
-            songTitle: "CarKaraoke",
-            artist: "Apple Music • Spotify",
-            previousLine: "Previous lyric line",
-            currentLine: "Live synced lyrics for passengers",
-            nextLine: "Next line appears right here",
+            songTitle: "Blinding Lights",
+            artist: "The Weeknd",
+            previousLine: "I said, ooh, I'm blinded by the lights",
+            currentLine: "No, I can't sleep until I feel your touch",
+            nextLine: "I said, ooh, I'm drowning in the night",
             isPlaying: true,
             playbackStartDate: nil,
             trackDuration: 0,
@@ -83,6 +84,7 @@ struct CarKaraokeTimelineProvider: TimelineProvider {
             return
         }
 
+        // Paused or no lyrics: emit a single frozen static entry so lyrics stop immediately.
         guard snapshot.isPlaying,
               !song.lyrics.isEmpty,
               let startDate = snapshot.resolvedPlaybackStartDate else {
@@ -91,19 +93,144 @@ struct CarKaraokeTimelineProvider: TimelineProvider {
             return
         }
 
-        // Pre-sort once and anchor every entry to `startDate + line.time`.
-        let sortedLyrics = song.lyrics.sorted { $0.time < $1.time }
         let currentPlaybackTime = max(0, now.timeIntervalSince(startDate))
+        let entries: [CarKaraokeWidgetEntry]
+
+        if settings.pacingMode == .verseChunks {
+            entries = buildChunkedTimelineEntries(
+                song: song,
+                now: now,
+                startDate: startDate,
+                currentPlaybackTime: currentPlaybackTime,
+                family: context.family,
+                settings: settings
+            )
+        } else {
+            entries = buildLineByLineTimelineEntries(
+                song: song,
+                now: now,
+                startDate: startDate,
+                currentPlaybackTime: currentPlaybackTime,
+                settings: settings
+            )
+        }
+
+        completion(Timeline(entries: entries, policy: .never))
+    }
+
+    // MARK: - Verse Chunks Timeline (Recommended: ~15–22 entries/song)
+
+    private func buildChunkedTimelineEntries(
+        song: Song,
+        now: Date,
+        startDate: Date,
+        currentPlaybackTime: TimeInterval,
+        family: WidgetFamily,
+        settings: KaraokeDisplaySettings
+    ) -> [CarKaraokeWidgetEntry] {
+        let chunks = LyricChunker.buildChunks(
+            from: song.lyrics,
+            minSpacing: 8.0,
+            maxLinesPerChunk: 2
+        )
 
         var entries: [CarKaraokeWidgetEntry] = []
         entries.append(
-            makeScheduledEntry(
+            makeChunkEntry(
+                song: song,
+                chunks: chunks,
+                playbackTime: currentPlaybackTime,
+                entryDate: now,
+                startDate: startDate,
+                settings: settings
+            )
+        )
+
+        var lastScheduledDate = now
+        for chunk in chunks where chunk.startTime > currentPlaybackTime + 0.15 {
+            guard entries.count < Self.maxScheduledEntries else { break }
+            let entryDate = startDate.addingTimeInterval(chunk.startTime)
+            guard entryDate >= lastScheduledDate.addingTimeInterval(3.0) else { continue }
+            entries.append(
+                makeChunkEntry(
+                    song: song,
+                    chunks: chunks,
+                    playbackTime: chunk.startTime + 0.01,
+                    entryDate: entryDate,
+                    startDate: startDate,
+                    settings: settings
+                )
+            )
+            lastScheduledDate = entryDate
+        }
+
+        let endDate = startDate.addingTimeInterval(song.duration)
+        if endDate > lastScheduledDate.addingTimeInterval(1.0) {
+            entries.append(
+                CarKaraokeWidgetEntry(
+                    date: endDate,
+                    songTitle: song.title,
+                    artist: song.artist,
+                    previousLine: chunks.last?.primaryLine ?? "",
+                    currentLine: "Up next…",
+                    nextLine: "",
+                    isPlaying: false,
+                    playbackStartDate: nil,
+                    trackDuration: song.duration,
+                    settings: settings
+                )
+            )
+        }
+
+        return entries
+    }
+
+    private func makeChunkEntry(
+        song: Song,
+        chunks: [LyricChunk],
+        playbackTime: TimeInterval,
+        entryDate: Date,
+        startDate: Date,
+        settings: KaraokeDisplaySettings
+    ) -> CarKaraokeWidgetEntry {
+        let lines = LyricChunker.displayLines(
+            in: chunks,
+            at: playbackTime,
+            fallbackTitle: song.title
+        )
+        return CarKaraokeWidgetEntry(
+            date: entryDate,
+            songTitle: song.title,
+            artist: song.artist,
+            previousLine: lines.previous,
+            currentLine: lines.current,
+            nextLine: lines.next,
+            isPlaying: true,
+            playbackStartDate: startDate,
+            trackDuration: song.duration,
+            settings: settings
+        )
+    }
+
+    // MARK: - Line-by-Line Timeline
+
+    private func buildLineByLineTimelineEntries(
+        song: Song,
+        now: Date,
+        startDate: Date,
+        currentPlaybackTime: TimeInterval,
+        settings: KaraokeDisplaySettings
+    ) -> [CarKaraokeWidgetEntry] {
+        let sortedLyrics = song.lyrics.sorted { $0.time < $1.time }
+        var entries: [CarKaraokeWidgetEntry] = []
+
+        entries.append(
+            makeScheduledLineEntry(
                 song: song,
                 sortedLyrics: sortedLyrics,
                 playbackTime: currentPlaybackTime,
                 entryDate: now,
                 startDate: startDate,
-                isPlaying: true,
                 settings: settings
             )
         )
@@ -112,17 +239,16 @@ struct CarKaraokeTimelineProvider: TimelineProvider {
         for line in sortedLyrics where line.time > currentPlaybackTime + 0.15 {
             guard entries.count < Self.maxScheduledEntries else { break }
             let entryDate = startDate.addingTimeInterval(line.time)
-            guard entryDate.timeIntervalSince(lastScheduledDate) >= Self.minimumEntrySpacing else {
+            guard entryDate.timeIntervalSince(lastScheduledDate) >= Self.lineByLineMinSpacing else {
                 continue
             }
             entries.append(
-                makeScheduledEntry(
+                makeScheduledLineEntry(
                     song: song,
                     sortedLyrics: sortedLyrics,
                     playbackTime: line.time + 0.01,
                     entryDate: entryDate,
                     startDate: startDate,
-                    isPlaying: true,
                     settings: settings
                 )
             )
@@ -147,13 +273,10 @@ struct CarKaraokeTimelineProvider: TimelineProvider {
             )
         }
 
-        // Policy `.never`: the main app explicitly triggers a single clean reload when
-        // the song changes, pauses/resumes, seeks, or sync buffer changes. This avoids
-        // wasting WidgetKit's daily budget on redundant `.atEnd` reloads.
-        completion(Timeline(entries: entries, policy: .never))
+        return entries
     }
 
-    // MARK: - Helpers
+    // MARK: - Shared Helpers
 
     private func makeEntry(
         from snapshot: KaraokePlaybackSnapshot,
@@ -193,16 +316,15 @@ struct CarKaraokeTimelineProvider: TimelineProvider {
         )
     }
 
-    private func makeScheduledEntry(
+    private func makeScheduledLineEntry(
         song: Song,
         sortedLyrics: [LyricLine],
         playbackTime: TimeInterval,
         entryDate: Date,
         startDate: Date,
-        isPlaying: Bool,
         settings: KaraokeDisplaySettings
     ) -> CarKaraokeWidgetEntry {
-        let resolved = resolveLines(in: sortedLyrics, at: playbackTime)
+        let resolved = LyricChunker.resolveLineWindow(in: sortedLyrics, at: playbackTime)
         let currentDisplay = resolved.current.isEmpty
             ? (resolved.next.isEmpty ? song.title : "♪  \(resolved.next)")
             : resolved.current
@@ -214,39 +336,11 @@ struct CarKaraokeTimelineProvider: TimelineProvider {
             previousLine: resolved.previous,
             currentLine: currentDisplay,
             nextLine: resolved.current.isEmpty ? "" : resolved.next,
-            isPlaying: isPlaying,
+            isPlaying: true,
             playbackStartDate: startDate,
             trackDuration: song.duration,
             settings: settings
         )
-    }
-
-    private func resolveLines(
-        in lyrics: [LyricLine],
-        at time: TimeInterval
-    ) -> (previous: String, current: String, next: String) {
-        guard !lyrics.isEmpty else { return ("", "", "") }
-        if time < lyrics[0].time {
-            return ("", "", lyrics[0].text)
-        }
-
-        var low = 0
-        var high = lyrics.count - 1
-        var active = 0
-        while low <= high {
-            let mid = low + (high - low) / 2
-            if lyrics[mid].time <= time {
-                active = mid
-                low = mid + 1
-            } else {
-                high = mid - 1
-            }
-        }
-
-        let prev = active > 0 ? lyrics[active - 1].text : ""
-        let curr = lyrics[active].text
-        let next = active + 1 < lyrics.count ? lyrics[active + 1].text : ""
-        return (prev, curr, next)
     }
 }
 
@@ -258,38 +352,50 @@ struct CarKaraokeWidgetEntryView: View {
 
     let entry: CarKaraokeWidgetEntry
 
-    private static let sunsetGold = Color(red: 1.00, green: 0.62, blue: 0.14)
-    private static let midnightSurface = Color(red: 0.05, green: 0.02, blue: 0.10)
+    private static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
+    private static let cockpitStage = Color(red: 0.051, green: 0.051, blue: 0.059)  // #0D0D0F
 
     private var primaryColor: Color {
-        colorScheme == .dark ? .white : .black
+        colorScheme == .dark
+            ? Color(red: 0.929, green: 0.929, blue: 0.929)
+            : Color(red: 0.07, green: 0.07, blue: 0.08)
     }
 
     private var secondaryColor: Color {
-        colorScheme == .dark ? .white.opacity(0.68) : .black.opacity(0.66)
+        colorScheme == .dark
+            ? Color(red: 0.631, green: 0.631, blue: 0.651)
+            : Color(red: 0.32, green: 0.32, blue: 0.35)
     }
 
-    private var tertiaryColor: Color {
-        colorScheme == .dark ? .white.opacity(0.45) : .black.opacity(0.45)
+    private var mutedColor: Color {
+        colorScheme == .dark
+            ? Color(red: 0.522, green: 0.522, blue: 0.545)
+            : Color(red: 0.50, green: 0.50, blue: 0.54)
     }
 
     private var backgroundColor: Color {
-        colorScheme == .dark ? Self.midnightSurface : .white
+        colorScheme == .dark ? Self.cockpitStage : .white
     }
 
     var body: some View {
         let scale = entry.settings.fontScale
         let lineCount = family == .systemSmall ? min(entry.settings.lineCount, 2) : entry.settings.lineCount
 
-        VStack(alignment: .leading, spacing: family == .systemSmall ? 5 : 7) {
-            HStack(spacing: 5) {
-                Image(systemName: entry.isPlaying ? "music.mic" : "pause.fill")
-                    .font(.caption2.bold())
-                    .foregroundStyle(Self.sunsetGold)
+        VStack(alignment: .leading, spacing: family == .systemSmall ? 4 : 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(entry.isPlaying ? Self.amber : mutedColor.opacity(0.55))
+                    .frame(width: 6, height: 6)
                 Text(entry.songTitle)
-                    .font(.caption.bold())
+                    .font(.caption.weight(.medium))
                     .foregroundStyle(secondaryColor)
                     .lineLimit(1)
+                if family != .systemSmall, !entry.artist.isEmpty {
+                    Text("· \(entry.artist)")
+                        .font(.caption)
+                        .foregroundStyle(mutedColor)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 0)
             }
 
@@ -297,8 +403,8 @@ struct CarKaraokeWidgetEntryView: View {
 
             if lineCount >= 3, !entry.previousLine.isEmpty {
                 Text(entry.previousLine)
-                    .font(.system(size: 13 * scale, weight: .medium, design: .rounded))
-                    .foregroundStyle(tertiaryColor)
+                    .font(.system(size: 13 * scale, weight: .regular))
+                    .foregroundStyle(mutedColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
@@ -306,14 +412,13 @@ struct CarKaraokeWidgetEntryView: View {
             Text(entry.currentLine)
                 .font(
                     .system(
-                        size: (family == .systemSmall ? 18 : 22) * scale,
-                        weight: .heavy,
-                        design: .rounded
+                        size: (family == .systemSmall ? 18 : 21) * scale,
+                        weight: .semibold
                     )
                 )
                 .foregroundStyle(primaryColor)
                 .lineLimit(2)
-                .minimumScaleFactor(0.68)
+                .minimumScaleFactor(0.7)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if lineCount >= 2, !entry.nextLine.isEmpty {
@@ -321,13 +426,12 @@ struct CarKaraokeWidgetEntryView: View {
                     .font(
                         .system(
                             size: (family == .systemSmall ? 13 : 15) * scale,
-                            weight: .semibold,
-                            design: .rounded
+                            weight: .medium
                         )
                     )
                     .foregroundStyle(secondaryColor)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -345,7 +449,7 @@ struct CarKaraokeWidgetEntryView: View {
                     } currentValueLabel: {
                         EmptyView()
                     }
-                    .tint(Self.sunsetGold)
+                    .tint(Self.amber)
                 }
             }
         }

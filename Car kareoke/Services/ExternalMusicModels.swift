@@ -20,13 +20,6 @@ public nonisolated enum PlaybackSource: String, Codable, CaseIterable, Identifia
         case .spotify: return "Spotify"
         }
     }
-
-    public var systemImage: String {
-        switch self {
-        case .appleMusic: return "applelogo"
-        case .spotify: return "dot.radiowaves.left.and.right"
-        }
-    }
 }
 
 public nonisolated enum LyricsProviderPreference: String, Codable, CaseIterable, Identifiable, Sendable {

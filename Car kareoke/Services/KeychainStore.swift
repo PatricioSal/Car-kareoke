@@ -20,11 +20,11 @@ public nonisolated enum KeychainStore {
         case musixmatchAPIKey = "musixmatch.api_key"
     }
 
-    public static func save(_ value: String, for key: Key) {
+    @discardableResult
+    public static func save(_ value: String, for key: Key) -> OSStatus {
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
-            delete(key)
-            return
+            return delete(key)
         }
 
         let query: [String: Any] = [
@@ -43,8 +43,9 @@ public nonisolated enum KeychainStore {
             var newItem = query
             newItem[kSecValueData as String] = data
             newItem[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            SecItemAdd(newItem as CFDictionary, nil)
+            return SecItemAdd(newItem as CFDictionary, nil)
         }
+        return status
     }
 
     public static func load(_ key: Key) -> String? {
@@ -64,12 +65,13 @@ public nonisolated enum KeychainStore {
         return String(data: data, encoding: .utf8)
     }
 
-    public static func delete(_ key: Key) {
+    @discardableResult
+    public static func delete(_ key: Key) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: key.rawValue
         ]
-        SecItemDelete(query as CFDictionary)
+        return SecItemDelete(query as CFDictionary)
     }
 }

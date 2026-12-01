@@ -10,9 +10,9 @@ It uses **ActivityKit Live Activities** and **WidgetKit** (rather than the restr
 
 - **Apple Music & Spotify Live Sync:** Automatically detects the currently playing track and playback position from Apple Music (`MPMusicPlayerController`) or Spotify (OAuth 2.0 PKCE + Web API).
 - **Automatic Synced Lyrics Lookup:** Fetches `.lrc` time-synced lyrics from **LRCLIB** (free, no API key required) or an optional **Musixmatch API key** (stored securely in iOS Keychain), with on-disk offline caching and a plain-lyrics timing fallback.
-- **CarPlay Live Activity & Widget:** High-contrast midnight-sunset layouts tailored for CarPlay Dashboard (`.supplementalActivityFamilies([.small])`), Lock Screen, Dynamic Island, and Home Screen widgets (`systemSmall` / `systemMedium`).
-- **Timestamp-Anchored Sync (`playbackStartDate + elapsed`):** Anchors Spotify playback to a latency-compensated `playbackStartDate` (with zero silent-audio hacks), plus a `beginBackgroundTask` grace window, optional **Keep Screen Awake (Passenger Mode)**, and APNs Live Activity push-token support for full background updates.
-- **Sync Buffer & Instant Resync:** Built-in millisecond offset slider (`-3000 ms` to `+3000 ms`, `50 ms` steps) and one-tap **Resync Now** button to correct any Bluetooth or streaming latency on the fly.
+- **CarPlay Live Activity & Widget:** High-contrast dark graphite + warm-amber automotive layouts tailored for CarPlay Dashboard (`.supplementalActivityFamilies([.small])`), Lock Screen, Dynamic Island, and Home Screen widgets (`systemSmall` / `systemMedium`).
+- **One-Fetch Timeline + Verse-Chunk Pacing + Clean Pause/Resume:** Fetches all synced lyrics once per song, anchors to a latency-compensated `playbackStartDate + elapsed`, groups CarPlay Widget & Live Activity updates into readable **Verse Chunks (~8–12s)** (slashing ActivityKit updates by 50–67% and keeping CarPlay Widget timelines to ~15–22 entries per song), and includes instant Pause/Resume & Resync controls.
+- **Sync Buffer & Instant Resync:** Built-in millisecond offset slider (`-3000 ms` to `+3000 ms`, `50 ms` steps), **CarPlay Pacing** selector (`Verse Chunks` vs `Line by Line`), and one-tap **Pause / Resume / Resync** right on the Sing screen.
 - **Customizable Display:** Font scale slider (`85%`–`145%`), visible line count (`1`, `2`, or `3` lines), and Light/Dark CarPlay Dashboard preview.
 
 ---
@@ -22,7 +22,7 @@ It uses **ActivityKit Live Activities** and **WidgetKit** (rather than the restr
 ```text
 Apple Music (MPMusicPlayerController)  ──┐
                                          ├──▶ KaraokeAppModel (@MainActor)
-Spotify Web API (OAuth PKCE, 3.5s poll) ─┘        │
+Spotify Web API (OAuth PKCE, 8s poll)   ─┘        │
                                                   ├──▶ LyricsLookupService (LRCLIB / Musixmatch + Disk Cache)
                                                   │          └──▶ LRCParser ──▶ [LyricLine]
                                                   ├──▶ playbackStartDate + elapsed (+ ms buffer)
@@ -38,7 +38,7 @@ The Xcode project (`Car kareoke.xcodeproj`) uses folder-synchronized targets:
 
 | Target | Folder | Purpose |
 | --- | --- | --- |
-| **`Car kareoke`** (Main App) | `Car kareoke/` | UI (`Sing`, `Connect`, `Settings`), Apple Music & Spotify clients, lyrics lookup, sync engine, background keep-alive, Live Activity manager |
+| **`Car kareoke`** (Main App) | `Car kareoke/` | UI (`Sing`, `Connect`, `Settings`), Apple Music & Spotify clients, lyrics lookup, sync engine, Live Activity manager |
 | **`LyricsExtension`** (Widget Extension) | `Lyrics/` | `CarKaraokeLyricsWidget` (`systemSmall` / `systemMedium`) and `CarKaraokeLiveActivity` (CarPlay Dashboard, Lock Screen, Dynamic Island) |
 
 ```text
@@ -58,12 +58,12 @@ Car kareoke/
 │   ├── LRCParser.swift                # .lrc timestamp & metadata parser
 │   ├── LyricsLookupService.swift      # LRCLIB + optional Musixmatch + cache + plain fallback
 │   ├── LyricSyncEngine.swift          # Background-safe DispatchSourceTimer + O(log n) lookup
-│   └── LiveActivityManager.swift      # Single-session Live Activity + APNs push token hook
+│   └── LiveActivityManager.swift      # Single-session Live Activity with 0.65s rate limiter
 ├── ViewModels/
 │   └── KaraokeAppModel.swift          # Central state coordinator, ms buffer & Resync
 └── Views/
-    ├── Theme.swift                    # Midnight-sunset neon palette
-    ├── PlayerView.swift               # Live lyric stage, empty hero & quick Resync
+    ├── Theme.swift                    # Dark graphite cockpit palette + warm-amber accent
+    ├── PlayerView.swift               # Live lyric stage, telemetry bar & quick Resync
     ├── ConnectView.swift              # Apple Music, Spotify PKCE & Lyrics API config
     └── SettingsView.swift             # ms sync buffer, Resync Now, font/lines & CarPlay preview
 
@@ -71,7 +71,6 @@ Lyrics/
 ├── LyricsBundle.swift                 # Registers Widget & Live Activity
 ├── Lyrics.swift                       # Passive CarPlay / Home Screen widget
 ├── LyricsLiveActivity.swift           # Passive CarPlay (.small) / Lock Screen / Dynamic Island UI
-├── LyricsControl.swift                # Intentionally empty (no interactive CarPlay controls)
 ├── Assets.xcassets/                   # Widget AppIcon & AccentColor
 └── Shared/
     ├── KaraokeSharedModels.swift      # Shared models copy for LyricsExtension
@@ -90,8 +89,7 @@ Lyrics/
    - `LyricsExtension` (`LyricsExtension.entitlements`)
    - *(If you rename the App Group, update `AppGroupConfig.suiteName` in both `KaraokeSharedModels.swift` files.)*
 4. Verify capabilities on `Car kareoke` (already configured):
-   - **Background Modes:** `Audio, AirPlay, and Picture in Picture` (`Car-kareoke-Info.plist`)
-   - **Info.plist:** `NSSupportsLiveActivities = YES`, `NSAppleMusicUsageDescription`, and `CFBundleURLTypes` with URL scheme `carkaraoke`.
+   - **Info.plist (`Car-kareoke-Info.plist`):** `NSSupportsLiveActivitiesFrequentUpdates = YES`, `NSAppleMusicUsageDescription`, and `CFBundleURLTypes` with URL scheme `carkaraoke`. *(No silent-audio background mode is used.)*
 
 ### 2. Install on Your iPhone
 1. Connect your iPhone to your Mac using a **USB data cable**, unlock it, and tap **Trust**.
@@ -127,7 +125,7 @@ Lyrics/
 
 | Symptom | Cause | Fix |
 | --- | --- | --- |
-| **Lyrics freeze when Spotify is backgrounded / phone locked** | iOS suspends apps shortly after backgrounding, halting in-process timers and Spotify Web API polling (silent-audio keep-alive is intentionally avoided). | Use **Settings → Keep Screen Awake (Passenger Mode)** while CarKaraoke is open, or connect an APNs backend using `LiveActivityManager.pushTokenHex` (`pushType: .token`) to push lyric updates while the phone is locked. |
+| **Lyrics freeze when Spotify is backgrounded / phone locked** | iOS suspends apps shortly after backgrounding, halting in-process timers and Spotify Web API polling (silent-audio keep-alive is intentionally avoided). | Enable **Settings → Keep screen awake** while CarKaraoke is mounted for a passenger, or rely on the CarPlay Widget's single-reload full-song timeline. |
 | **CarPlay Widget screen doesn't advance unless Resync is tapped** | Calling `WidgetCenter.reloadTimelines` too often exhausts `chronod`'s 40–70/day budget (blocking background reloads while foreground Resync stays exempt), and CarPlay throttles sub-minute widget flips. | CarKaraoke now reloads the widget **once per song** with a full-song timeline anchored to `playbackStartDate` (`policy: .never`, ≥2s entry spacing) + a live `ProgressView(timerInterval:)`. For real-time every-line updates on CarPlay, use the **CarPlay Live Activity** on the Dashboard. |
 | **Lyrics are slightly behind or ahead of the music** | Bluetooth/CarPlay audio latency or slightly offset `.lrc` timestamps. | Open **Settings → Lyrics Sync Timing**: slide **Sync Buffer** right (`+ms`) if lyrics arrive late, or left (`-ms`) if too early, then tap **Resync Lyrics Now**. |
 | **`'ActivityAttributes' is unavailable in macOS`** | Xcode build destination is set to **`My Mac`**. | Change the top toolbar from `LyricsExtension > My Mac` to **`Car kareoke > [Your iPhone / iOS 26 Simulator]`**. |
@@ -148,8 +146,8 @@ Lyrics/
   - A **free Apple ID** (Personal Team) requires re-installing the app from Xcode every 7 days and may restrict **App Groups** (required for app-to-widget sharing). A paid Apple Developer account removes both limitations.
 - **CarPlay & WidgetKit / ActivityKit Limits:**
   - **No CarPlay entitlement:** Because CarKaraoke does not use the `CarPlay` framework, it cannot render custom interactive CarPlay app screens. All CarPlay UI is strictly read-only.
-  - **CarPlay Widget throttling:** iOS enforces a daily WidgetKit reload budget (~40–70 reloads/day) and aggressively throttles sub-minute widget flips on CarPlay. Use the **Live Activity** on the CarPlay Dashboard for smooth line-by-line singing; the widget pre-schedules upcoming lines and nudges at most every 15 seconds.
-  - **ActivityKit foreground start & duration cap:** iOS only allows *creating* a new Live Activity while the app is in the foreground (CarKaraoke handles this by starting one persistent session up front and reusing `activity.update(...)` across song changes in the background). Apple caps active Live Activities at **8 hours**.
+  - **CarPlay Widget throttling:** iOS enforces a daily WidgetKit reload budget (~40–70 reloads/day) and aggressively throttles sub-minute widget flips on CarPlay. CarKaraoke reloads the widget once per song with pre-scheduled Verse Chunks (`policy: .never`, ≥3s spacing); use the **Live Activity** on the CarPlay Dashboard for live updates while mounted.
+  - **ActivityKit foreground start & duration cap:** iOS only allows *creating* a new Live Activity while the app is in the foreground (CarKaraoke handles this by starting one persistent session up front and reusing `activity.update(...)` across song changes). Apple caps active Live Activities at **8 hours**.
 - **Streaming & Lyrics API Restrictions:**
   - Neither Apple Music nor Spotify provides a public synced-lyrics API. Lyrics accuracy depends on **LRCLIB** (or your optional **Musixmatch** plan). When only unsynced plain lyrics are available, CarKaraoke distributes lines evenly across the track duration as an approximation.
-  - Spotify's `/v1/me/player/currently-playing` endpoint is polled every ~3.5 seconds (respecting `429 Retry-After` limits) and smoothly interpolated between polls; rapid scrubbing in Spotify may take up to 3.5 seconds to snap unless you tap **Resync Now**.
+  - Spotify's `/v1/me/player/currently-playing` endpoint is polled every **8 seconds** while playing (respecting `429 Retry-After` limits) and smoothly interpolated from `playbackStartDate + elapsed` between polls; rapid scrubbing in Spotify snaps on the next poll or immediately when you tap **Resync**.

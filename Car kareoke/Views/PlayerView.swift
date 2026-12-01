@@ -2,17 +2,18 @@
 //  PlayerView.swift
 //  Car kareoke
 //
-//  High-contrast live karaoke stage synced to Apple Music or Spotify,
-//  with one-tap Resync and quick buffer readout.
+//  High-contrast automotive lyric stage synced to Apple Music or Spotify,
+//  with one-tap Resync, manual pause/resume, and monospaced telemetry.
 //
 
 import SwiftUI
 
 struct PlayerView: View {
     @EnvironmentObject private var model: KaraokeAppModel
+    @ObservedObject var syncEngine: LyricSyncEngine
 
     private var displayedTime: TimeInterval {
-        min(model.syncEngine.currentTime, model.currentDuration)
+        min(syncEngine.currentTime, model.currentDuration)
     }
 
     var body: some View {
@@ -23,7 +24,7 @@ struct PlayerView: View {
                 if let song = model.currentSong {
                     activeStageView(song: song)
                 } else {
-                    emptyHeroView
+                    emptyStageView
                 }
             }
             .navigationTitle("CarKaraoke")
@@ -38,10 +39,14 @@ struct PlayerView: View {
                         } label: {
                             if model.isResyncing {
                                 ProgressView()
+                                    .tint(KaraokeTheme.textSecondary)
                             } else {
-                                Label("Resync", systemImage: "arrow.triangle.2.circlepath")
+                                Image(systemName: "arrow.triangle.2.circlepath")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(KaraokeTheme.textPrimary)
                             }
                         }
+                        .accessibilityLabel("Resync lyrics")
                         .disabled(model.isResyncing)
                     }
                 }
@@ -52,80 +57,72 @@ struct PlayerView: View {
     // MARK: - Active Lyrics Stage
 
     private func activeStageView(song: Song) -> some View {
-        VStack(spacing: 18) {
-            statusPills
+        VStack(alignment: .leading, spacing: 20) {
+            telemetryLine
 
-            VStack(spacing: 4) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(song.title)
-                    .font(.title2.bold())
-                    .foregroundStyle(.white)
-                    .multilineTextAlignment(.center)
+                    .font(.system(size: 22, weight: .semibold))
+                    .foregroundStyle(KaraokeTheme.textPrimary)
                     .lineLimit(2)
 
                 Text(song.artist)
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.white.opacity(0.7))
+                    .font(.subheadline)
+                    .foregroundStyle(KaraokeTheme.textSecondary)
                     .lineLimit(1)
             }
 
             lyricStageCard(song: song)
 
-            progressBarSection
+            progressSection
 
             quickActionBar
+
+            Spacer(minLength: 0)
 
             if !model.lyricsSourceNote.isEmpty {
                 Text(model.lyricsSourceNote)
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.55))
+                    .foregroundStyle(KaraokeTheme.textMuted)
                     .lineLimit(1)
             }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 16)
     }
 
-    private var statusPills: some View {
-        HStack(spacing: 8) {
-            if let source = model.activeSource {
-                Label(source.displayName, systemImage: source.systemImage)
-                    .font(.caption.bold())
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        Capsule()
-                            .fill(source == .spotify
-                                  ? KaraokeTheme.spotifyGreen.opacity(0.22)
-                                  : KaraokeTheme.appleMusicPink.opacity(0.22))
-                    )
-                    .foregroundStyle(source == .spotify ? KaraokeTheme.spotifyGreen : KaraokeTheme.appleMusicPink)
-            }
+    /// Quiet signature telemetry strip: amber status dot + monospaced source, live state, and buffer.
+    private var telemetryLine: some View {
+        let isLive = model.liveActivityManager.isActive && !model.isManuallyPaused
+        return HStack(spacing: 8) {
+            InstrumentStatusDot(isActive: isLive)
 
-            Label(
-                model.liveActivityManager.isActive ? "CarPlay Live" : "Standby",
-                systemImage: model.liveActivityManager.isActive ? "waveform" : "pause.fill"
-            )
-            .font(.caption.bold())
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(
-                Capsule()
-                    .fill(model.liveActivityManager.isActive
-                          ? KaraokeTheme.sunsetGold.opacity(0.2)
-                          : Color.white.opacity(0.1))
-            )
-            .foregroundStyle(model.liveActivityManager.isActive ? KaraokeTheme.sunsetGold : .white.opacity(0.65))
+            Text(telemetrySummary)
+                .font(.caption.monospaced())
+                .foregroundStyle(KaraokeTheme.textSecondary)
+                .lineLimit(1)
 
-            if model.settings.syncOffsetMs != 0 {
-                let sign = model.settings.syncOffsetMs > 0 ? "+" : ""
-                Text("\(sign)\(model.settings.syncOffsetMs) ms")
-                    .font(.caption.monospacedDigit().bold())
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(KaraokeTheme.sunsetMagenta.opacity(0.22)))
-                    .foregroundStyle(.white)
-            }
+            Spacer(minLength: 0)
         }
+    }
+
+    private var telemetrySummary: String {
+        var parts: [String] = []
+        if let source = model.activeSource {
+            parts.append(source.displayName)
+        }
+        if model.isManuallyPaused {
+            parts.append("Paused")
+        } else if model.liveActivityManager.isActive {
+            parts.append("CarPlay live")
+        } else {
+            parts.append("Standby")
+        }
+        if model.settings.syncOffsetMs != 0 {
+            let sign = model.settings.syncOffsetMs > 0 ? "+" : ""
+            parts.append("\(sign)\(model.settings.syncOffsetMs) ms")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func lyricStageCard(song: Song) -> some View {
@@ -133,20 +130,20 @@ struct PlayerView: View {
         let lineCount = model.settings.lineCount
         let currentDisplay: String
         if model.isFetchingLyrics {
-            currentDisplay = "Fetching synced lyrics…"
-        } else if model.syncEngine.currentLine.isEmpty {
-            currentDisplay = model.syncEngine.nextLine.isEmpty
-                ? (song.lyrics.isEmpty ? "No synced lyrics found for this track" : song.title)
-                : "♪  Get ready…"
+            currentDisplay = "Loading synced lyrics…"
+        } else if syncEngine.currentLine.isEmpty {
+            currentDisplay = syncEngine.nextLine.isEmpty
+                ? (song.lyrics.isEmpty ? "No synced lyrics for this track" : song.title)
+                : "Intro…"
         } else {
-            currentDisplay = model.syncEngine.currentLine
+            currentDisplay = syncEngine.currentLine
         }
 
         return VStack(alignment: .leading, spacing: 16) {
             if lineCount >= 3 {
-                Text(model.syncEngine.previousLine.isEmpty ? " " : model.syncEngine.previousLine)
-                    .font(.system(size: 16 * scale, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.42))
+                Text(syncEngine.previousLine.isEmpty ? " " : syncEngine.previousLine)
+                    .font(.system(size: 15 * scale, weight: .regular))
+                    .foregroundStyle(KaraokeTheme.textMuted)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -155,53 +152,51 @@ struct PlayerView: View {
             HStack(spacing: 12) {
                 if model.isFetchingLyrics {
                     ProgressView()
-                        .tint(KaraokeTheme.sunsetGold)
+                        .tint(KaraokeTheme.amber)
                 }
                 Text(currentDisplay)
-                    .font(.system(size: 30 * scale, weight: .heavy, design: .rounded))
-                    .foregroundStyle(.white)
-                    .shadow(color: KaraokeTheme.sunsetMagenta.opacity(0.35), radius: 10, x: 0, y: 2)
+                    .font(.system(size: 28 * scale, weight: .semibold))
+                    .foregroundStyle(KaraokeTheme.textPrimary)
                     .lineLimit(2)
-                    .minimumScaleFactor(0.68)
+                    .minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
             if lineCount >= 2 {
-                Text(model.syncEngine.nextLine.isEmpty ? " " : model.syncEngine.nextLine)
-                    .font(.system(size: 19 * scale, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.68))
+                Text(syncEngine.nextLine.isEmpty ? " " : syncEngine.nextLine)
+                    .font(.system(size: 18 * scale, weight: .medium))
+                    .foregroundStyle(KaraokeTheme.textSecondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
         .padding(24)
-        .frame(maxWidth: .infinity, minHeight: 240, alignment: .center)
+        .frame(maxWidth: .infinity, minHeight: 240, alignment: .leading)
         .background(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .fill(KaraokeTheme.stageBackground)
+            RoundedRectangle(cornerRadius: KaraokeTheme.stageRadius, style: .continuous)
+                .fill(KaraokeTheme.stage)
                 .overlay(
-                    RoundedRectangle(cornerRadius: 26, style: .continuous)
-                        .strokeBorder(KaraokeTheme.accentGradient.opacity(0.55), lineWidth: 1.5)
+                    RoundedRectangle(cornerRadius: KaraokeTheme.stageRadius, style: .continuous)
+                        .strokeBorder(KaraokeTheme.hairline, lineWidth: 1)
                 )
-                .shadow(color: KaraokeTheme.sunsetPurple.opacity(0.28), radius: 24, x: 0, y: 12)
         )
-        .animation(.easeInOut(duration: 0.2), value: model.syncEngine.currentLineIndex)
+        .animation(.easeOut(duration: 0.18), value: syncEngine.currentLineIndex)
     }
 
-    private var progressBarSection: some View {
+    private var progressSection: some View {
         let fraction = max(0, min(1, displayedTime / model.currentDuration))
-        return VStack(spacing: 6) {
+        return VStack(spacing: 8) {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(Color.white.opacity(0.14))
+                        .fill(KaraokeTheme.raised)
                     Capsule()
-                        .fill(KaraokeTheme.accentGradient)
-                        .frame(width: max(8, geo.size.width * fraction))
+                        .fill(model.isManuallyPaused ? KaraokeTheme.textMuted : KaraokeTheme.amber)
+                        .frame(width: max(4, geo.size.width * fraction))
                 }
             }
-            .frame(height: 6)
+            .frame(height: 4)
 
             HStack {
                 Text(formatTime(displayedTime))
@@ -209,93 +204,153 @@ struct PlayerView: View {
                 Text(formatTime(model.currentDuration))
             }
             .font(.caption.monospacedDigit())
-            .foregroundStyle(.white.opacity(0.6))
+            .foregroundStyle(KaraokeTheme.textMuted)
         }
     }
 
     private var quickActionBar: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 8) {
+            Button {
+                model.toggleManualPause()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: model.isManuallyPaused ? "play.fill" : "pause.fill")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(model.isManuallyPaused ? "Resume" : "Pause")
+                        .font(.subheadline.weight(.medium))
+                }
+                .padding(.horizontal, 16)
+                .frame(height: 44)
+                .background(
+                    KaraokeTheme.raised,
+                    in: RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                        .strokeBorder(
+                            model.isManuallyPaused ? KaraokeTheme.amber.opacity(0.45) : KaraokeTheme.hairline,
+                            lineWidth: 1
+                        )
+                )
+                .foregroundStyle(model.isManuallyPaused ? KaraokeTheme.amber : KaraokeTheme.textPrimary)
+            }
+
             Button {
                 Task { await model.resyncNow() }
             } label: {
-                Label(model.isResyncing ? "Syncing…" : "Resync Now", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.subheadline.bold())
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
-                    .background(KaraokeTheme.accentGradient, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.white)
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(model.isResyncing ? "Syncing…" : "Resync")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 44)
+                .background(
+                    KaraokeTheme.primaryActionFill,
+                    in: RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                )
+                .foregroundStyle(KaraokeTheme.primaryActionText)
             }
             .disabled(model.isResyncing)
 
             Button {
                 model.selectedTab = .settings
             } label: {
-                Label("Buffer", systemImage: "timer")
-                    .font(.subheadline.bold())
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
-                    .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.white)
+                Image(systemName: "timer")
+                    .font(.system(size: 15, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .background(
+                        KaraokeTheme.raised,
+                        in: RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                            .strokeBorder(KaraokeTheme.hairline, lineWidth: 1)
+                    )
+                    .foregroundStyle(KaraokeTheme.textSecondary)
             }
+            .accessibilityLabel("Adjust sync buffer")
 
             Button(role: .destructive) {
                 model.stopFollowing()
             } label: {
                 Image(systemName: "stop.fill")
-                    .font(.subheadline.bold())
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 12)
-                    .background(Color.red.opacity(0.2), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .foregroundStyle(.red)
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 44, height: 44)
+                    .background(
+                        KaraokeTheme.raised,
+                        in: RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                            .strokeBorder(KaraokeTheme.hairline, lineWidth: 1)
+                    )
+                    .foregroundStyle(KaraokeTheme.negative)
             }
             .accessibilityLabel("Stop following playback")
         }
     }
 
-    // MARK: - Branded Empty / Waiting Hero
+    // MARK: - Idle / Waiting State
 
-    private var emptyHeroView: some View {
-        VStack(spacing: 22) {
-            Spacer(minLength: 12)
+    private var emptyStageView: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            Spacer(minLength: 24)
 
-            Image("BrandLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 132, height: 132)
-                .clipShape(RoundedRectangle(cornerRadius: 30, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 30, style: .continuous)
-                        .strokeBorder(KaraokeTheme.accentGradient, lineWidth: 2)
-                )
-                .shadow(color: KaraokeTheme.sunsetMagenta.opacity(0.45), radius: 24, x: 0, y: 10)
+            HStack(spacing: 16) {
+                Image("BrandLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 72, height: 72)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(KaraokeTheme.hairlineStrong, lineWidth: 1)
+                    )
 
-            VStack(spacing: 8) {
-                Text(model.activeSource == nil ? "Ready to Sing" : "Waiting for \(model.activeSource!.displayName)")
-                    .font(.title.bold())
-                    .foregroundStyle(.white)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        InstrumentStatusDot(isActive: model.activeSource != nil)
+                        Text(model.activeSource == nil ? "Idle" : "Listening · \(model.activeSource!.displayName)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(KaraokeTheme.textSecondary)
+                    }
 
-                Text(
-                    model.activeSource == nil
-                        ? "Connect Apple Music or Spotify and start playing any song to see live synced lyrics on your CarPlay Dashboard."
-                        : "Play any song in \(model.activeSource!.displayName) and CarKaraoke will automatically pull and sync its lyrics."
-                )
-                .font(.subheadline)
-                .foregroundStyle(.white.opacity(0.72))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 20)
+                    Text(model.activeSource == nil ? "CarPlay lyrics for passengers" : "Waiting for playback")
+                        .font(.system(size: 22, weight: .semibold))
+                        .foregroundStyle(KaraokeTheme.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+
+            Text(
+                model.activeSource == nil
+                    ? "Connect Apple Music or Spotify to sync time-coded lyrics onto your CarPlay dashboard"
+                    : "Start any track in \(model.activeSource!.displayName) and lyrics will sync automatically"
+            )
+            .font(.subheadline)
+            .foregroundStyle(KaraokeTheme.textSecondary)
+            .fixedSize(horizontal: false, vertical: true)
 
             if model.activeSource == nil {
                 VStack(spacing: 12) {
                     Button {
                         Task { await model.connectAndFollowAppleMusic() }
                     } label: {
-                        Label("Connect Apple Music", systemImage: "applelogo")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 14)
-                            .background(KaraokeTheme.appleMusicPink, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .foregroundStyle(.white)
+                        HStack(spacing: 8) {
+                            Image(systemName: "applelogo")
+                                .font(.system(size: 15, weight: .semibold))
+                            Text("Connect Apple Music")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 48)
+                        .background(
+                            KaraokeTheme.primaryActionFill,
+                            in: RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                        )
+                        .foregroundStyle(KaraokeTheme.primaryActionText)
                     }
 
                     Button {
@@ -305,43 +360,59 @@ struct PlayerView: View {
                             model.selectedTab = .connect
                         }
                     } label: {
-                        Label(
-                            model.spotifyClient.isConnected ? "Follow Spotify" : "Connect Spotify",
-                            systemImage: "dot.radiowaves.left.and.right"
-                        )
-                        .font(.headline)
+                        HStack(spacing: 8) {
+                            Image(systemName: "dot.radiowaves.left.and.right")
+                                .font(.system(size: 15, weight: .medium))
+                            Text(model.spotifyClient.isConnected ? "Follow Spotify" : "Connect Spotify")
+                                .font(.subheadline.weight(.medium))
+                        }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 14)
-                        .background(KaraokeTheme.spotifyGreen, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .foregroundStyle(.black)
+                        .frame(height: 48)
+                        .background(
+                            KaraokeTheme.surface,
+                            in: RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                                .strokeBorder(KaraokeTheme.hairlineStrong, lineWidth: 1)
+                        )
+                        .foregroundStyle(KaraokeTheme.textPrimary)
                     }
                 }
-                .padding(.horizontal, 28)
             } else {
                 Button {
                     Task { await model.resyncNow() }
                 } label: {
-                    Label("Check Now", systemImage: "arrow.triangle.2.circlepath")
-                        .font(.headline)
-                        .padding(.horizontal, 28)
-                        .padding(.vertical, 12)
-                        .background(KaraokeTheme.accentGradient, in: Capsule())
-                        .foregroundStyle(.white)
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text(model.isResyncing ? "Checking…" : "Check now")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 48)
+                    .background(
+                        KaraokeTheme.primaryActionFill,
+                        in: RoundedRectangle(cornerRadius: KaraokeTheme.controlRadius, style: .continuous)
+                    )
+                    .foregroundStyle(KaraokeTheme.primaryActionText)
                 }
+                .disabled(model.isResyncing)
             }
 
             Spacer()
 
             HStack(spacing: 8) {
-                Image(systemName: "car.fill")
-                    .foregroundStyle(KaraokeTheme.sunsetGold)
-                Text("CarPlay widgets & Live Activities are display-only for passengers.")
+                Image(systemName: "car")
+                    .font(.system(size: 13))
+                    .foregroundStyle(KaraokeTheme.textMuted)
+                Text("CarPlay widgets and Live Activities are read-only for passengers")
                     .font(.caption)
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(KaraokeTheme.textMuted)
             }
-            .padding(.bottom, 8)
         }
-        .padding()
+        .padding(.horizontal, 20)
+        .padding(.vertical, 20)
     }
 
     private func formatTime(_ seconds: TimeInterval) -> String {

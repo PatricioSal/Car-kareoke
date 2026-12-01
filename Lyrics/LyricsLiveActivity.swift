@@ -12,42 +12,50 @@ import SwiftUI
 import WidgetKit
 
 struct CarKaraokeLiveActivity: Widget {
-    private static let sunsetGold = Color(red: 1.00, green: 0.62, blue: 0.14)
-    private static let midnightSurface = Color(red: 0.05, green: 0.02, blue: 0.10)
+    private static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
+    private static let cockpitStage = Color(red: 0.051, green: 0.051, blue: 0.059)  // #0D0D0F
+    private static let textPrimary = Color(red: 0.929, green: 0.929, blue: 0.929)
+    private static let textSecondary = Color(red: 0.631, green: 0.631, blue: 0.651)
+    private static let textMuted = Color(red: 0.522, green: 0.522, blue: 0.545)
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: KaraokeAttributes.self) { context in
             CarKaraokeLiveActivityBannerView(state: context.state)
-                .activityBackgroundTint(Self.midnightSurface)
-                .activitySystemActionForegroundColor(Color.white)
+                .activityBackgroundTint(Self.cockpitStage)
+                .activitySystemActionForegroundColor(Self.textPrimary)
 
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    Label(context.state.songTitle, systemImage: "music.mic")
-                        .font(.caption.bold())
-                        .foregroundStyle(Self.sunsetGold)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(context.state.isPlaying ? Self.amber : Self.textMuted)
+                            .frame(width: 6, height: 6)
+                        Text(context.state.songTitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Self.textPrimary)
+                            .lineLimit(1)
+                    }
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.isPlaying ? "SING" : "PAUSED")
-                        .font(.caption2.bold())
-                        .foregroundStyle(context.state.isPlaying ? Self.sunsetGold : .secondary)
+                    Text(context.state.isPlaying ? "Live" : "Paused")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(context.state.isPlaying ? Self.amber : Self.textMuted)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(context.state.currentLine)
-                            .font(.system(size: 18 * context.state.fontScale, weight: .heavy, design: .rounded))
-                            .foregroundStyle(.white)
+                            .font(.system(size: 18 * context.state.fontScale, weight: .semibold))
+                            .foregroundStyle(Self.textPrimary)
                             .lineLimit(2)
                             .minimumScaleFactor(0.75)
 
                         if context.state.maxVisibleLines >= 2, !context.state.nextLine.isEmpty {
                             Text(context.state.nextLine)
-                                .font(.system(size: 13 * context.state.fontScale, weight: .semibold, design: .rounded))
-                                .foregroundStyle(.white.opacity(0.68))
+                                .font(.system(size: 13 * context.state.fontScale, weight: .medium))
+                                .foregroundStyle(Self.textSecondary)
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.75)
                         }
@@ -57,15 +65,15 @@ struct CarKaraokeLiveActivity: Widget {
                 }
             } compactLeading: {
                 Image(systemName: "music.mic")
-                    .foregroundStyle(Self.sunsetGold)
+                    .foregroundStyle(Self.amber)
             } compactTrailing: {
                 Image(systemName: context.state.isPlaying ? "waveform" : "pause.fill")
-                    .foregroundStyle(.white)
+                    .foregroundStyle(Self.textPrimary)
             } minimal: {
                 Image(systemName: "music.mic")
-                    .foregroundStyle(Self.sunsetGold)
+                    .foregroundStyle(Self.amber)
             }
-            .keylineTint(Self.sunsetGold)
+            .keylineTint(Self.amber)
         }
         // Required so iOS 26 CarPlay Dashboard (and Apple Watch Smart Stack) can render this Live Activity cleanly.
         .supplementalActivityFamilies([.small])
@@ -77,29 +85,32 @@ private struct CarKaraokeLiveActivityBannerView: View {
 
     let state: KaraokeAttributes.ContentState
 
-    private static let sunsetGold = Color(red: 1.00, green: 0.62, blue: 0.14)
-    private static let midnightSurface = Color(red: 0.05, green: 0.02, blue: 0.10)
+    private static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
+    private static let cockpitStage = Color(red: 0.051, green: 0.051, blue: 0.059)  // #0D0D0F
+    private static let textPrimary = Color(red: 0.929, green: 0.929, blue: 0.929)
+    private static let textSecondary = Color(red: 0.631, green: 0.631, blue: 0.651)
+    private static let textMuted = Color(red: 0.522, green: 0.522, blue: 0.545)
 
     var body: some View {
         let scale = min(max(state.fontScale, 0.85), 1.45)
         let isCompactCarPlay = activityFamily == .small
         let lines = isCompactCarPlay ? min(state.maxVisibleLines, 2) : min(max(state.maxVisibleLines, 1), 3)
 
-        VStack(alignment: .leading, spacing: isCompactCarPlay ? 4 : 6) {
-            HStack(spacing: 5) {
-                Image(systemName: state.isPlaying ? "music.mic" : "pause.fill")
-                    .font((isCompactCarPlay ? Font.caption2 : Font.caption).bold())
-                    .foregroundStyle(Self.sunsetGold)
+        VStack(alignment: .leading, spacing: isCompactCarPlay ? 4 : 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(state.isPlaying ? Self.amber : Self.textMuted.opacity(0.55))
+                    .frame(width: 6, height: 6)
 
                 Text(state.songTitle)
-                    .font((isCompactCarPlay ? Font.caption2 : Font.caption).bold())
-                    .foregroundStyle(.white.opacity(0.88))
+                    .font((isCompactCarPlay ? Font.caption2 : Font.caption).weight(.medium))
+                    .foregroundStyle(Self.textSecondary)
                     .lineLimit(1)
 
                 if !isCompactCarPlay, !state.artist.isEmpty {
-                    Text("• \(state.artist)")
+                    Text("· \(state.artist)")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.55))
+                        .foregroundStyle(Self.textMuted)
                         .lineLimit(1)
                 }
 
@@ -108,8 +119,8 @@ private struct CarKaraokeLiveActivityBannerView: View {
 
             if lines >= 3, !state.previousLine.isEmpty {
                 Text(state.previousLine)
-                    .font(.system(size: 13 * scale, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.45))
+                    .font(.system(size: 13 * scale, weight: .regular))
+                    .foregroundStyle(Self.textMuted)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
             }
@@ -117,28 +128,26 @@ private struct CarKaraokeLiveActivityBannerView: View {
             Text(state.currentLine)
                 .font(
                     .system(
-                        size: (isCompactCarPlay ? 18 : 22) * scale,
-                        weight: .heavy,
-                        design: .rounded
+                        size: (isCompactCarPlay ? 18 : 21) * scale,
+                        weight: .semibold
                     )
                 )
-                .foregroundStyle(.white)
+                .foregroundStyle(Self.textPrimary)
                 .lineLimit(2)
-                .minimumScaleFactor(0.70)
+                .minimumScaleFactor(0.72)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             if lines >= 2, !state.nextLine.isEmpty {
                 Text(state.nextLine)
                     .font(
                         .system(
-                            size: (isCompactCarPlay ? 12 : 15) * scale,
-                            weight: .semibold,
-                            design: .rounded
+                            size: (isCompactCarPlay ? 12 : 14) * scale,
+                            weight: .medium
                         )
                     )
-                    .foregroundStyle(.white.opacity(0.68))
+                    .foregroundStyle(Self.textSecondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 
@@ -152,15 +161,15 @@ private struct CarKaraokeLiveActivityBannerView: View {
                     } currentValueLabel: {
                         EmptyView()
                     }
-                    .tint(Self.sunsetGold)
+                    .tint(Self.amber)
                     .padding(.top, 2)
                 }
             }
         }
         .padding(.horizontal, isCompactCarPlay ? 12 : 16)
-        .padding(.vertical, isCompactCarPlay ? 10 : 14)
+        .padding(.vertical, isCompactCarPlay ? 12 : 16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Self.midnightSurface)
+        .background(Self.cockpitStage)
     }
 }
 

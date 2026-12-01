@@ -2,9 +2,8 @@
 //  LiveActivityManager.swift
 //  Car kareoke
 //
-//  Manages a SINGLE long-lived ActivityKit Live Activity session for CarPlay
-//  Dashboard and Lock Screen, with optional APNs remote push-token observation
-//  so a lightweight server can push lyric line updates while the app is suspended.
+//  Manages a single long-lived ActivityKit Live Activity session for CarPlay
+//  Dashboard and Lock Screen with a 0.65s rate limiter.
 //
 
 #if os(iOS)
@@ -17,20 +16,12 @@ import Foundation
 public final class LiveActivityManager: ObservableObject {
     @Published public private(set) var isActive: Bool = false
     @Published public private(set) var updateCount: Int = 0
-    @Published public private(set) var lastStatusMessage: String = "Inactive"
-    /// Hex-encoded ActivityKit APNs push token when `requestPushToken` is enabled
-    /// (send this to a backend server to push lyric updates while the app is suspended).
-    @Published public private(set) var pushTokenHex: String?
 
     private static let sessionID = "carkaraoke-live-session"
-
-    /// Minimum spacing between consecutive ActivityKit updates to avoid exhausting
-    /// the system update budget during rapid scrubbing.
     private let minimumUpdateInterval: TimeInterval = 0.65
 
     #if os(iOS)
     private var currentActivity: Activity<KaraokeAttributes>?
-    private var pushTokenTask: Task<Void, Never>?
     #endif
     private var lastSentState: KaraokeAttributes.ContentState?
     private var lastUpdateDate: Date = .distantPast
@@ -42,17 +33,12 @@ public final class LiveActivityManager: ObservableObject {
         if let existing = Activity<KaraokeAttributes>.activities.first(where: { $0.activityState == .active }) {
             currentActivity = existing
             isActive = true
-            lastStatusMessage = "Reconnected to active session"
-            observePushTokens(for: existing)
         }
         #endif
     }
 
     deinit {
         pendingUpdateTask?.cancel()
-        #if os(iOS)
-        pushTokenTask?.cancel()
-        #endif
     }
 
     public var areActivitiesEnabled: Bool {
@@ -64,15 +50,10 @@ public final class LiveActivityManager: ObservableObject {
     }
 
     /// Ensures a single Live Activity is running and updates it with `initialState`.
-    /// Set `requestPushToken: true` once you add the Push Notifications capability + APNs backend.
-    public func ensureRunning(
-        with initialState: KaraokeAttributes.ContentState,
-        requestPushToken: Bool = false
-    ) {
+    public func ensureRunning(with initialState: KaraokeAttributes.ContentState) {
         #if os(iOS)
         guard areActivitiesEnabled else {
             isActive = false
-            lastStatusMessage = "Live Activities disabled in iOS Settings"
             return
         }
 
@@ -95,29 +76,23 @@ public final class LiveActivityManager: ObservableObject {
             let activity = try Activity.request(
                 attributes: attributes,
                 content: content,
-                pushType: requestPushToken ? .token : nil
+                pushType: nil
             )
             currentActivity = activity
             lastSentState = initialState
             lastUpdateDate = Date()
             updateCount += 1
             isActive = true
-            lastStatusMessage = "Live (\(initialState.songTitle))"
-            if requestPushToken {
-                observePushTokens(for: activity)
-            }
         } catch {
             currentActivity = nil
             isActive = false
-            lastStatusMessage = "Open app once to start Live Activity: \(error.localizedDescription)"
         }
         #else
         isActive = false
-        lastStatusMessage = "Live Activities require an iOS device or iOS Simulator"
         #endif
     }
 
-    /// Pushes a Live Activity update ONLY when `state` differs from the last sent state.
+    /// Pushes a Live Activity update only when `state` differs from the last sent state.
     public func updateIfNeeded(
         state: KaraokeAttributes.ContentState,
         forceImmediate: Bool = false
@@ -164,15 +139,10 @@ public final class LiveActivityManager: ObservableObject {
         pendingState = nil
 
         #if os(iOS)
-        pushTokenTask?.cancel()
-        pushTokenTask = nil
-        pushTokenHex = nil
-
         let activitiesToEnd = Activity<KaraokeAttributes>.activities
         currentActivity = nil
         lastSentState = nil
         isActive = false
-        lastStatusMessage = "Stopped"
 
         guard !activitiesToEnd.isEmpty else { return }
         Task {
@@ -183,24 +153,10 @@ public final class LiveActivityManager: ObservableObject {
         #else
         lastSentState = nil
         isActive = false
-        lastStatusMessage = "Stopped"
         #endif
     }
 
     #if os(iOS)
-    private func observePushTokens(for activity: Activity<KaraokeAttributes>) {
-        pushTokenTask?.cancel()
-        pushTokenTask = Task { [weak self] in
-            for await tokenData in activity.pushTokenUpdates {
-                guard !Task.isCancelled else { break }
-                let hex = tokenData.map { String(format: "%02x", $0) }.joined()
-                await MainActor.run {
-                    self?.pushTokenHex = hex
-                }
-            }
-        }
-    }
-
     private func dispatchUpdate(
         _ state: KaraokeAttributes.ContentState,
         on activity: Activity<KaraokeAttributes>
@@ -208,7 +164,6 @@ public final class LiveActivityManager: ObservableObject {
         lastSentState = state
         lastUpdateDate = Date()
         updateCount += 1
-        lastStatusMessage = "Updated #\(updateCount)"
 
         let content = ActivityContent(state: state, staleDate: nil)
         Task {

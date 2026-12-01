@@ -33,7 +33,8 @@ public nonisolated enum LRCParser {
     /// Parses a full `.lrc` document, extracting metadata tags (`[ti:]`, `[ar:]`, `[al:]`, `[offset:]`)
     /// and all timestamped lyric lines.
     ///
-    /// Offset convention: `[offset:ms]` shifts all timestamps by `ms / 1000.0` seconds, clamped at `>= 0`.
+    /// Offset convention (standard LRC): positive `[offset:ms]` shifts lyrics earlier
+    /// (subtracts `ms / 1000.0` from each timestamp, clamped at `>= 0`).
     public static func parse(_ content: String) -> ParsedLRC {
         let cleaned = content.replacingOccurrences(of: "\u{FEFF}", with: "")
         let rawLines = cleaned.components(separatedBy: .newlines)
@@ -106,7 +107,7 @@ public nonisolated enum LRCParser {
 
         let lyricLines = sortedEntries.map { entry in
             LyricLine(
-                time: max(0, entry.rawTime + offsetSeconds),
+                time: max(0, entry.rawTime - offsetSeconds),
                 text: entry.text
             )
         }
@@ -123,24 +124,6 @@ public nonisolated enum LRCParser {
     /// Convenience helper returning only the sorted `[LyricLine]` array.
     public static func parseLines(_ content: String) -> [LyricLine] {
         parse(content).lines
-    }
-
-    /// Builds a `Song` from `.lrc` content, falling back to provided title/artist when tags are omitted.
-    public static func parseSong(
-        from content: String,
-        fallbackTitle: String,
-        fallbackArtist: String = "Unknown Artist",
-        duration: TimeInterval = 0
-    ) -> Song {
-        let parsed = parse(content)
-        let resolvedTitle = (parsed.title?.isEmpty == false ? parsed.title! : fallbackTitle)
-        let resolvedArtist = (parsed.artist?.isEmpty == false ? parsed.artist! : fallbackArtist)
-        return Song(
-            title: resolvedTitle,
-            artist: resolvedArtist,
-            lyrics: parsed.lines,
-            duration: duration
-        )
     }
 
     // MARK: - Private Parsing Helpers
