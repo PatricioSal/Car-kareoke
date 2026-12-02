@@ -131,16 +131,140 @@ public nonisolated struct LyricChunk: Identifiable, Equatable, Hashable, Sendabl
 }
 
 public nonisolated enum LyricChunker {
+    public static let defaultMaxSingleLineChars: Int = 88
+
+    /// Splits ultra-long single lyric lines (> `maxLineChars`) at natural punctuation or word
+    /// boundaries and distributes timestamps proportionally across each line's duration so
+    /// CarPlay Live Activity never clips verses with "…".
+    public static func splitLongLines(
+        _ lyrics: [LyricLine],
+        trackDuration: TimeInterval = 0,
+        maxLineChars: Int = defaultMaxSingleLineChars
+    ) -> [LyricLine] {
+        let sorted = lyrics.sorted { $0.time < $1.time }
+        guard !sorted.isEmpty else { return [] }
+        let safeMax = max(maxLineChars, 24)
+        var result: [LyricLine] = []
+        result.reserveCapacity(sorted.count)
+
+        for (index, line) in sorted.enumerated() {
+            let trimmed = line.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count <= safeMax {
+                result.append(line)
+                continue
+            }
+
+            let parts = splitTextIntoBalancedSegments(trimmed, maxChars: safeMax)
+            guard parts.count > 1 else {
+                result.append(line)
+                continue
+            }
+
+            let nextTime: TimeInterval
+            if index + 1 < sorted.count {
+                nextTime = max(sorted[index + 1].time, line.time + 0.8)
+            } else {
+                nextTime = max(trackDuration, line.time + 4.0)
+            }
+            let span = max(nextTime - line.time, 0.8)
+            let totalChars = max(parts.reduce(0) { $0 + $1.count }, 1)
+            var offsetChars = 0
+
+            for (partIndex, part) in parts.enumerated() {
+                let fraction = Double(offsetChars) / Double(totalChars)
+                let partTime = partIndex == 0 ? line.time : (line.time + span * fraction)
+                result.append(LyricLine(time: partTime, text: part))
+                offsetChars += part.count
+            }
+        }
+
+        return result
+    }
+
+    private static func splitTextIntoBalancedSegments(_ text: String, maxChars: Int) -> [String] {
+        var segments: [String] = []
+        var remaining = text.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        while remaining.count > maxChars {
+            let piecesLeft = max(2, Int(ceil(Double(remaining.count) / Double(maxChars))))
+            let target = min(maxChars, max(12, remaining.count / piecesLeft))
+            let chars = Array(remaining)
+            let limit = min(maxChars, chars.count - 1)
+
+            // 1. Prefer natural punctuation break (comma, semicolon, dash, etc.) near target.
+            let punctRangeLow = max(1, target - 18)
+            var splitIdx: Int?
+            var bestDistance = Int.max
+            let punctuation: Set<Character> = [",", ";", "?", "!", "—", "–", "-"]
+
+            if punctRangeLow <= limit {
+                for i in punctRangeLow...limit {
+                    if punctuation.contains(chars[i]),
+                       i + 1 < chars.count,
+                       chars[i + 1].isWhitespace {
+                        let dist = abs((i + 1) - target)
+                        if dist < bestDistance {
+                            bestDistance = dist
+                            splitIdx = i + 1
+                        }
+                    }
+                }
+            }
+
+            // 2. Otherwise pick the whitespace nearest target within limit.
+            if splitIdx == nil {
+                let spaceRangeLow = max(1, target / 2)
+                if spaceRangeLow <= limit {
+                    for i in spaceRangeLow...limit where chars[i].isWhitespace {
+                        let dist = abs(i - target)
+                        if dist < bestDistance {
+                            bestDistance = dist
+                            splitIdx = i
+                        }
+                    }
+                }
+            }
+
+            // 3. Fallback: last whitespace before limit, or hard cut at limit.
+            if splitIdx == nil {
+                for i in stride(from: limit, through: 1, by: -1) where chars[i].isWhitespace {
+                    splitIdx = i
+                    break
+                }
+            }
+
+            let cut = max(1, min(splitIdx ?? limit, chars.count - 1))
+            let head = String(chars[..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tail = String(chars[cut...]).trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if !head.isEmpty {
+                segments.append(head)
+            }
+            if tail.isEmpty || tail.count >= remaining.count {
+                break
+            }
+            remaining = tail
+        }
+
+        if !remaining.isEmpty {
+            segments.append(remaining)
+        }
+        return segments
+    }
+
     /// Groups sorted `[LyricLine]` into readable chunks within `minSpacing` and a character budget
-    /// so long verses stand on their own without truncation and no lyric lines are ever dropped.
+    /// sized for equal-weight Verse Blocks so long verses stand on their own without truncation
+    /// and no lyric lines are ever dropped.
     public static func buildChunks(
         from lyrics: [LyricLine],
         minSpacing: TimeInterval = 8.0,
         maxLinesPerChunk: Int = 2,
-        maxPrimaryChars: Int = 48,
-        maxCombinedChars: Int = 88
+        maxPrimaryChars: Int = 38,
+        maxCombinedChars: Int = 72,
+        maxSingleLineChars: Int = defaultMaxSingleLineChars,
+        trackDuration: TimeInterval = 0
     ) -> [LyricChunk] {
-        let sorted = lyrics.sorted { $0.time < $1.time }
+        let sorted = splitLongLines(lyrics, trackDuration: trackDuration, maxLineChars: maxSingleLineChars)
         guard !sorted.isEmpty else { return [] }
 
         let clampedMaxLines = min(max(maxLinesPerChunk, 1), 3)
@@ -158,8 +282,9 @@ public nonisolated enum LyricChunker {
                 while index < sorted.count, collected.count < clampedMaxLines {
                     let nextLine = sorted[index]
                     let fitsTime = nextLine.time - chunkStart < minSpacing
+                    let fitsIndividual = nextLine.text.count <= maxPrimaryChars
                     let fitsLength = totalChars + nextLine.text.count <= maxCombinedChars
-                    if fitsTime && fitsLength {
+                    if fitsTime && fitsIndividual && fitsLength {
                         collected.append(nextLine.text)
                         totalChars += nextLine.text.count
                         index += 1
@@ -221,8 +346,9 @@ public nonisolated enum LyricChunker {
         return (prev, chunks[active], next)
     }
 
-    /// Maps the active chunk into `(previous, current, next)` display lines so `primaryLine`
-    /// is always in `current` and never hidden on compact 2-line CarPlay tiles.
+    /// Maps the active chunk into `(previous, current, next)` display lines.
+    /// Standalone 1-line verses leave `next` empty so they own the full CarPlay tile
+    /// without peeking or prematurely highlighting the upcoming chunk.
     public static func displayLines(
         in chunks: [LyricChunk],
         at time: TimeInterval,
@@ -230,13 +356,10 @@ public nonisolated enum LyricChunker {
     ) -> (previous: String, current: String, next: String) {
         let (prev, active, upcoming) = resolveChunkWindow(in: chunks, at: time)
         if let chunk = active {
-            let nextLine = chunk.secondaryLine.isEmpty
-                ? (upcoming?.primaryLine ?? "")
-                : chunk.secondaryLine
             return (
                 previous: prev?.lastLine ?? "",
                 current: chunk.primaryLine,
-                next: nextLine
+                next: chunk.secondaryLine
             )
         } else if let first = upcoming {
             return (
@@ -295,6 +418,8 @@ public nonisolated struct KaraokeAttributes: Sendable {
         /// Effective wall-clock date when track time `0:00` started (nil when paused/idle).
         public var playbackStartDate: Date?
         public var trackDuration: TimeInterval
+        /// True when rendering a Verse Chunks block where both lines share equal highlight styling.
+        public var isVerseBlock: Bool
 
         public init(
             previousLine: String,
@@ -306,7 +431,8 @@ public nonisolated struct KaraokeAttributes: Sendable {
             fontScale: Double = 1.0,
             maxVisibleLines: Int = 2,
             playbackStartDate: Date? = nil,
-            trackDuration: TimeInterval = 0
+            trackDuration: TimeInterval = 0,
+            isVerseBlock: Bool = false
         ) {
             self.previousLine = previousLine
             self.currentLine = currentLine
@@ -318,6 +444,22 @@ public nonisolated struct KaraokeAttributes: Sendable {
             self.maxVisibleLines = maxVisibleLines
             self.playbackStartDate = playbackStartDate
             self.trackDuration = trackDuration
+            self.isVerseBlock = isVerseBlock
+        }
+
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.previousLine = try container.decode(String.self, forKey: .previousLine)
+            self.currentLine = try container.decode(String.self, forKey: .currentLine)
+            self.nextLine = try container.decode(String.self, forKey: .nextLine)
+            self.songTitle = try container.decode(String.self, forKey: .songTitle)
+            self.artist = try container.decode(String.self, forKey: .artist)
+            self.isPlaying = try container.decode(Bool.self, forKey: .isPlaying)
+            self.fontScale = try container.decode(Double.self, forKey: .fontScale)
+            self.maxVisibleLines = try container.decode(Int.self, forKey: .maxVisibleLines)
+            self.playbackStartDate = try container.decodeIfPresent(Date.self, forKey: .playbackStartDate)
+            self.trackDuration = try container.decodeIfPresent(TimeInterval.self, forKey: .trackDuration) ?? 0
+            self.isVerseBlock = try container.decodeIfPresent(Bool.self, forKey: .isVerseBlock) ?? false
         }
     }
 

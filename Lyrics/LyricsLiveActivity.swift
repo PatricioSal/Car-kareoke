@@ -60,18 +60,19 @@ struct CarKaraokeLiveActivity: Widget {
                                 .lineLimit(1)
                         } else {
                             let showSecond = context.state.maxVisibleLines >= 2 && !context.state.nextLine.isEmpty
+                            let equalVerseBlock = context.state.isVerseBlock && showSecond
                             Text(context.state.currentLine)
-                                .font(.system(size: 18 * context.state.fontScale, weight: .semibold))
+                                .font(.system(size: (equalVerseBlock ? 15 : 18) * context.state.fontScale, weight: .semibold))
                                 .foregroundStyle(Self.textPrimary)
-                                .lineLimit(showSecond ? 2 : 3)
-                                .minimumScaleFactor(0.68)
+                                .lineLimit(showSecond ? 2 : 4)
+                                .minimumScaleFactor(showSecond ? 0.60 : 0.55)
 
                             if showSecond {
                                 Text(context.state.nextLine)
-                                    .font(.system(size: 13 * context.state.fontScale, weight: .medium))
-                                    .foregroundStyle(Self.textSecondary)
+                                    .font(.system(size: (equalVerseBlock ? 15 : 13) * context.state.fontScale, weight: equalVerseBlock ? .semibold : .medium))
+                                    .foregroundStyle(equalVerseBlock ? Self.textPrimary : Self.textSecondary)
                                     .lineLimit(2)
-                                    .minimumScaleFactor(0.68)
+                                    .minimumScaleFactor(equalVerseBlock ? 0.60 : 0.65)
                             }
                         }
                     }
@@ -112,9 +113,12 @@ private struct CarKaraokeLiveActivityBannerView: View {
         let isCompactCarPlay = activityFamily == .small
         let lines = isCompactCarPlay ? min(state.maxVisibleLines, 2) : min(max(state.maxVisibleLines, 1), 3)
         let isActivelyPlaying = state.isPlaying && !isStale
-        let showSecondLine = lines >= 2 && !state.nextLine.isEmpty
+        let hidePeekForLongLine = isCompactCarPlay && !state.isVerseBlock && state.currentLine.count > 68
+        let showSecondLine = lines >= 2 && !state.nextLine.isEmpty && !hidePeekForLongLine
+        let equalVerseBlock = state.isVerseBlock && showSecondLine
+        let isMediumLongCompactLine = isCompactCarPlay && !state.isVerseBlock && state.currentLine.count > 52
 
-        VStack(alignment: .leading, spacing: isCompactCarPlay ? 4 : 8) {
+        VStack(alignment: .leading, spacing: isCompactCarPlay ? (equalVerseBlock ? 3 : 4) : (equalVerseBlock ? 6 : 8)) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(isActivelyPlaying ? Self.amber : Self.textMuted.opacity(0.55))
@@ -170,26 +174,38 @@ private struct CarKaraokeLiveActivityBannerView: View {
                 Text(state.currentLine)
                     .font(
                         .system(
-                            size: (isCompactCarPlay ? 18 : 21) * scale,
+                            size: (
+                                equalVerseBlock
+                                    ? (isCompactCarPlay ? 15.5 : 18.5)
+                                    : (isCompactCarPlay ? 17.5 : 21)
+                            ) * scale,
                             weight: .semibold
                         )
                     )
                     .foregroundStyle(Self.textPrimary)
-                    .lineLimit(showSecondLine ? 2 : 3)
-                    .minimumScaleFactor(0.65)
+                    .lineLimit(
+                        showSecondLine
+                            ? (isMediumLongCompactLine ? 3 : 2)
+                            : 4
+                    )
+                    .minimumScaleFactor(showSecondLine ? 0.58 : 0.52)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 if showSecondLine {
                     Text(state.nextLine)
                         .font(
                             .system(
-                                size: (isCompactCarPlay ? 12 : 14) * scale,
-                                weight: .medium
+                                size: (
+                                    equalVerseBlock
+                                        ? (isCompactCarPlay ? 15.5 : 18.5)
+                                        : (isCompactCarPlay ? 12 : 14)
+                                ) * scale,
+                                weight: equalVerseBlock ? .semibold : .medium
                             )
                         )
-                        .foregroundStyle(Self.textSecondary)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.68)
+                        .foregroundStyle(equalVerseBlock ? Self.textPrimary : Self.textSecondary)
+                        .lineLimit(isMediumLongCompactLine ? 1 : 2)
+                        .minimumScaleFactor(equalVerseBlock ? 0.58 : 0.62)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
 

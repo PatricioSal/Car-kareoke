@@ -12,6 +12,9 @@ struct SettingsView: View {
     @EnvironmentObject private var model: KaraokeAppModel
     let syncEngine: LyricSyncEngine
 
+    @State private var syncOffsetDraft: Double = 0
+    @State private var fontScaleDraft: Double = 1.0
+
     var body: some View {
         NavigationStack {
             Form {
@@ -26,6 +29,54 @@ struct SettingsView: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
+            .onAppear {
+                syncOffsetDraft = Double(model.settings.syncOffsetMs)
+                fontScaleDraft = model.settings.fontScale
+            }
+            .onChange(of: model.settings.syncOffsetMs) { _, newValue in
+                let target = Double(newValue)
+                if syncOffsetDraft != target {
+                    syncOffsetDraft = target
+                }
+            }
+            .onChange(of: model.settings.fontScale) { _, newValue in
+                if abs(fontScaleDraft - newValue) > 0.001 {
+                    fontScaleDraft = newValue
+                }
+            }
+            .onChange(of: syncOffsetDraft) { _, newValue in
+                let rounded = Int(newValue.rounded())
+                guard rounded != model.settings.syncOffsetMs else { return }
+                var updated = model.settings
+                updated.syncOffsetMs = rounded
+                model.updateSettings(updated, immediate: false)
+            }
+            .onChange(of: fontScaleDraft) { _, newValue in
+                guard abs(newValue - model.settings.fontScale) > 0.001 else { return }
+                var updated = model.settings
+                updated.fontScale = newValue
+                model.updateSettings(updated, immediate: false)
+            }
+            .onChange(of: model.settings.pacingMode) { oldValue, _ in
+                var previous = model.settings
+                previous.pacingMode = oldValue
+                model.applySettingsSideEffects(from: previous, to: model.settings, immediate: true)
+            }
+            .onChange(of: model.settings.spotifyPollMode) { oldValue, _ in
+                var previous = model.settings
+                previous.spotifyPollMode = oldValue
+                model.applySettingsSideEffects(from: previous, to: model.settings, immediate: true)
+            }
+            .onChange(of: model.settings.lineCount) { oldValue, _ in
+                var previous = model.settings
+                previous.lineCount = oldValue
+                model.applySettingsSideEffects(from: previous, to: model.settings, immediate: true)
+            }
+            .onChange(of: model.settings.previewAppearance) { oldValue, _ in
+                var previous = model.settings
+                previous.previewAppearance = oldValue
+                model.applySettingsSideEffects(from: previous, to: model.settings, immediate: true)
+            }
         }
     }
 
@@ -49,14 +100,7 @@ struct SettingsView: View {
                 }
 
                 Slider(
-                    value: Binding(
-                        get: { Double(model.settings.syncOffsetMs) },
-                        set: { newValue in
-                            var updated = model.settings
-                            updated.syncOffsetMs = Int(newValue.rounded())
-                            model.updateSettings(updated, immediate: false)
-                        }
-                    ),
+                    value: $syncOffsetDraft,
                     in: -3000...3000,
                     step: 50
                 )
@@ -98,17 +142,7 @@ struct SettingsView: View {
             .padding(.vertical, 4)
             .listRowBackground(KaraokeTheme.surface)
 
-            Picker(
-                "CarPlay pacing",
-                selection: Binding(
-                    get: { model.settings.pacingMode },
-                    set: { newValue in
-                        var updated = model.settings
-                        updated.pacingMode = newValue
-                        model.updateSettings(updated)
-                    }
-                )
-            ) {
+            Picker("CarPlay pacing", selection: $model.settings.pacingMode) {
                 ForEach(LyricPacingMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
                 }
@@ -116,17 +150,7 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .listRowBackground(KaraokeTheme.surface)
 
-            Picker(
-                "Spotify sync",
-                selection: Binding(
-                    get: { model.settings.spotifyPollMode },
-                    set: { newValue in
-                        var updated = model.settings
-                        updated.spotifyPollMode = newValue
-                        model.updateSettings(updated)
-                    }
-                )
-            ) {
+            Picker("Spotify sync", selection: $model.settings.spotifyPollMode) {
                 ForEach(SpotifyPollMode.allCases) { mode in
                     Text(mode.displayName).tag(mode)
                 }
@@ -134,7 +158,19 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .listRowBackground(KaraokeTheme.surface)
 
+            Picker("Priority source", selection: $model.sourcePriority) {
+                ForEach(SourcePriorityPreference.allCases) { option in
+                    Text(option.displayName).tag(option)
+                }
+            }
+            .pickerStyle(.segmented)
+            .listRowBackground(KaraokeTheme.surface)
+
             Toggle("Keep screen awake", isOn: $model.keepScreenAwake)
+                .tint(KaraokeTheme.amber)
+                .listRowBackground(KaraokeTheme.surface)
+
+            Toggle("Auto-dim screen (15s)", isOn: $model.autoDimEnabled)
                 .tint(KaraokeTheme.amber)
                 .listRowBackground(KaraokeTheme.surface)
 
@@ -164,7 +200,7 @@ struct SettingsView: View {
         } header: {
             Text("Sync timing")
         } footer: {
-            Text("Line by Line updates every line cleanly; Verse Chunks pairs short lines (~50% fewer updates) while keeping long verses untruncated. Keep screen awake prevents iOS from suspending CarPlay Live Activity mid-drive.")
+            Text("Line by Line updates every line cleanly; Verse Chunks highlights paired lines equally (~50% fewer updates) while keeping long verses untruncated. Auto-dim blacks out the phone and lowers brightness after 15s while CarPlay stays live.")
         }
     }
 
@@ -198,14 +234,7 @@ struct SettingsView: View {
                         .monospacedDigit()
                 }
                 Slider(
-                    value: Binding(
-                        get: { model.settings.fontScale },
-                        set: { newValue in
-                            var updated = model.settings
-                            updated.fontScale = newValue
-                            model.updateSettings(updated, immediate: false)
-                        }
-                    ),
+                    value: $fontScaleDraft,
                     in: 0.85...1.45,
                     step: 0.05
                 )
@@ -213,17 +242,7 @@ struct SettingsView: View {
             }
             .listRowBackground(KaraokeTheme.surface)
 
-            Picker(
-                "Visible lines",
-                selection: Binding(
-                    get: { model.settings.lineCount },
-                    set: { newValue in
-                        var updated = model.settings
-                        updated.lineCount = newValue
-                        model.updateSettings(updated)
-                    }
-                )
-            ) {
+            Picker("Visible lines", selection: $model.settings.lineCount) {
                 Text("1 line").tag(1)
                 Text("2 lines").tag(2)
                 Text("3 lines").tag(3)
@@ -231,17 +250,7 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .listRowBackground(KaraokeTheme.surface)
 
-            Picker(
-                "Preview theme",
-                selection: Binding(
-                    get: { model.settings.previewAppearance },
-                    set: { newValue in
-                        var updated = model.settings
-                        updated.previewAppearance = newValue
-                        model.updateSettings(updated)
-                    }
-                )
-            ) {
+            Picker("Preview theme", selection: $model.settings.previewAppearance) {
                 ForEach(PreviewAppearance.allCases) { appearance in
                     Text(appearance.displayName).tag(appearance)
                 }
@@ -258,6 +267,7 @@ struct SettingsView: View {
             CarPlayPreviewCard(
                 syncEngine: syncEngine,
                 song: model.currentSong,
+                chunks: model.currentVerseChunks,
                 settings: model.settings
             )
             .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
@@ -313,23 +323,6 @@ struct SettingsView: View {
                     .foregroundStyle(KaraokeTheme.textSecondary)
             }
             .listRowBackground(KaraokeTheme.surface)
-
-            LabeledContent("Widget reloads (24h)") {
-                Text("\(model.widgetReloadsLast24Hours) / ~\(KaraokeAppModel.estimatedDailyWidgetReloadCap) est.")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(
-                        model.widgetReloadsLast24Hours >= KaraokeAppModel.estimatedDailyWidgetReloadCap - 5
-                            ? KaraokeTheme.amber
-                            : KaraokeTheme.textSecondary
-                    )
-            }
-            .listRowBackground(KaraokeTheme.surface)
-
-            Button("Reload CarPlay widget") {
-                model.reloadWidgetTimeline()
-            }
-            .foregroundStyle(KaraokeTheme.amber)
-            .listRowBackground(KaraokeTheme.surface)
         } header: {
             Text("Diagnostics")
         } footer: {
@@ -347,6 +340,7 @@ struct SettingsView: View {
 private struct CarPlayPreviewCard: View {
     @ObservedObject var syncEngine: LyricSyncEngine
     let song: Song?
+    let chunks: [LyricChunk]
     let settings: KaraokeDisplaySettings
 
     var body: some View {
@@ -358,20 +352,35 @@ private struct CarPlayPreviewCard: View {
         let borderColor = isDark ? KaraokeTheme.hairlineStrong : Color.black.opacity(0.12)
         let scale = settings.fontScale
         let lineCount = settings.lineCount
+        let isVerseBlock = settings.pacingMode == .verseChunks
 
         let title = song?.title ?? "Blinding Lights"
         let artist = song?.artist ?? "The Weeknd"
-        let prevLine = syncEngine.previousLine.isEmpty
-            ? "I said, ooh, I'm blinded by the lights"
-            : syncEngine.previousLine
-        let currLine = syncEngine.currentLine.isEmpty
-            ? "No, I can't sleep until I feel your touch"
-            : syncEngine.currentLine
-        let nextLine = syncEngine.nextLine.isEmpty
-            ? "I said, ooh, I'm drowning in the night"
-            : syncEngine.nextLine
 
-        return VStack(alignment: .leading, spacing: 8) {
+        let prevLine: String
+        let currLine: String
+        let nextLine: String
+        if isVerseBlock, !chunks.isEmpty {
+            let lines = LyricChunker.displayLines(in: chunks, at: syncEngine.currentTime, fallbackTitle: title)
+            prevLine = lines.previous
+            currLine = lines.current
+            nextLine = lines.next
+        } else {
+            prevLine = syncEngine.previousLine.isEmpty
+                ? "I said, ooh, I'm blinded by the lights"
+                : syncEngine.previousLine
+            currLine = syncEngine.currentLine.isEmpty
+                ? "No, I can't sleep until I feel your touch"
+                : syncEngine.currentLine
+            nextLine = syncEngine.nextLine.isEmpty
+                ? "I said, ooh, I'm drowning in the night"
+                : syncEngine.nextLine
+        }
+
+        let showSecondLine = lineCount >= 2 && !nextLine.isEmpty
+        let equalVerseBlock = isVerseBlock && showSecondLine
+
+        return VStack(alignment: .leading, spacing: equalVerseBlock ? 6 : 8) {
             HStack(spacing: 6) {
                 InstrumentStatusDot(isActive: true)
                 Text("\(title) · \(artist)")
@@ -384,7 +393,7 @@ private struct CarPlayPreviewCard: View {
                     .foregroundStyle(mutedText)
             }
 
-            if lineCount >= 3 {
+            if lineCount >= 3, !prevLine.isEmpty {
                 Text(prevLine)
                     .font(.system(size: 13 * scale, weight: .regular))
                     .foregroundStyle(mutedText)
@@ -393,17 +402,17 @@ private struct CarPlayPreviewCard: View {
             }
 
             Text(currLine)
-                .font(.system(size: 20 * scale, weight: .semibold))
+                .font(.system(size: (equalVerseBlock ? 17.5 : 20) * scale, weight: .semibold))
                 .foregroundStyle(primaryText)
-                .lineLimit(2)
-                .minimumScaleFactor(0.72)
+                .lineLimit(showSecondLine ? 2 : 4)
+                .minimumScaleFactor(showSecondLine ? 0.60 : 0.55)
 
-            if lineCount >= 2 {
+            if showSecondLine {
                 Text(nextLine)
-                    .font(.system(size: 14 * scale, weight: .medium))
-                    .foregroundStyle(secondaryText)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .font(.system(size: (equalVerseBlock ? 17.5 : 14) * scale, weight: equalVerseBlock ? .semibold : .medium))
+                    .foregroundStyle(equalVerseBlock ? primaryText : secondaryText)
+                    .lineLimit(2)
+                    .minimumScaleFactor(equalVerseBlock ? 0.60 : 0.68)
             }
 
             Capsule()

@@ -10,6 +10,7 @@ import SwiftUI
 
 struct ConnectView: View {
     @EnvironmentObject private var model: KaraokeAppModel
+    @ObservedObject var spotifyClient: SpotifyClient
 
     @State private var manualTokenInput = ""
     @State private var showManualTokenSection = false
@@ -44,51 +45,69 @@ struct ConnectView: View {
     // MARK: - Active Source Summary
 
     private var statusHeaderCard: some View {
-        HStack(spacing: 12) {
-            Image("BrandLogo")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 48, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(KaraokeTheme.hairlineStrong, lineWidth: 1)
-                )
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Playback source")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(KaraokeTheme.textPrimary)
-
-                HStack(spacing: 6) {
-                    InstrumentStatusDot(isActive: model.activeSource != nil)
-                    Text(
-                        model.activeSource.map { "Following \($0.displayName)" }
-                            ?? "No active source"
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                Image("BrandLogo")
+                    .resizable()
+                    .scaledToFit()
+                    .frame(width: 48, height: 48)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(KaraokeTheme.hairlineStrong, lineWidth: 1)
                     )
-                    .font(.caption.monospaced())
-                    .foregroundStyle(KaraokeTheme.textSecondary)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Playback source")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(KaraokeTheme.textPrimary)
+
+                    HStack(spacing: 6) {
+                        InstrumentStatusDot(isActive: model.activeSource != nil)
+                        Text(
+                            model.activeSource.map { "Following \($0.displayName)" }
+                                ?? "No active source"
+                        )
+                        .font(.caption.monospaced())
+                        .foregroundStyle(KaraokeTheme.textSecondary)
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                if model.activeSource != nil {
+                    Button("Stop") {
+                        model.stopFollowing()
+                    }
+                    .font(.caption.weight(.medium))
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(
+                        KaraokeTheme.raised,
+                        in: RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
+                            .strokeBorder(KaraokeTheme.hairline, lineWidth: 1)
+                    )
+                    .foregroundStyle(KaraokeTheme.negative)
                 }
             }
 
-            Spacer(minLength: 8)
+            Divider()
+                .overlay(KaraokeTheme.hairline)
 
-            if model.activeSource != nil {
-                Button("Stop") {
-                    model.stopFollowing()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Priority on launch")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(KaraokeTheme.textSecondary)
+
+                Picker("Priority on launch", selection: $model.sourcePriority) {
+                    ForEach(SourcePriorityPreference.allCases) { option in
+                        Text(option.displayName).tag(option)
+                    }
                 }
-                .font(.caption.weight(.medium))
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(
-                    KaraokeTheme.raised,
-                    in: RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
-                )
-                .overlay(
-                    RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
-                        .strokeBorder(KaraokeTheme.hairline, lineWidth: 1)
-                )
-                .foregroundStyle(KaraokeTheme.negative)
+                .pickerStyle(.segmented)
             }
         }
         .padding(16)
@@ -193,10 +212,7 @@ struct ConnectView: View {
 
                 TextField(
                     "Paste client ID from developer.spotify.com",
-                    text: Binding(
-                        get: { model.spotifyClient.clientID },
-                        set: { model.spotifyClient.clientID = $0 }
-                    )
+                    text: $spotifyClient.clientID
                 )
                 .autocorrectionDisabled()
                 .font(.footnote.monospaced())

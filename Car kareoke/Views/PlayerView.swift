@@ -33,6 +33,17 @@ struct PlayerView: View {
             #endif
             .toolbar {
                 if model.activeSource != nil {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            model.toggleDimMode()
+                        } label: {
+                            Image(systemName: "moon.fill")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(KaraokeTheme.textSecondary)
+                        }
+                        .accessibilityLabel("Dim screen for driving")
+                    }
+
                     ToolbarItem(placement: .primaryAction) {
                         Button {
                             Task { await model.resyncNow() }
@@ -447,7 +458,7 @@ struct PlayerView: View {
                 Image(systemName: "car")
                     .font(.system(size: 13))
                     .foregroundStyle(KaraokeTheme.textMuted)
-                Text("CarPlay widgets and Live Activities are read-only for passengers")
+                Text("CarPlay Live Activities are read-only for passengers")
                     .font(.caption)
                     .foregroundStyle(KaraokeTheme.textMuted)
             }

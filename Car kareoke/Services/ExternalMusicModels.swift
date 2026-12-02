@@ -22,6 +22,22 @@ public nonisolated enum PlaybackSource: String, Codable, CaseIterable, Identifia
     }
 }
 
+public nonisolated enum SourcePriorityPreference: String, Codable, CaseIterable, Identifiable, Sendable {
+    case spotify
+    case appleMusic
+    case lastUsed
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .spotify: return "Spotify"
+        case .appleMusic: return "Apple Music"
+        case .lastUsed: return "Last used"
+        }
+    }
+}
+
 public nonisolated enum LyricsProviderPreference: String, Codable, CaseIterable, Identifiable, Sendable {
     case lrclibOnly
     case musixmatchThenLRCLIB
