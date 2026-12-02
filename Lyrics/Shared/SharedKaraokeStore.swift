@@ -13,7 +13,8 @@ public nonisolated final class SharedKaraokeStore: Sendable {
 
     private enum Keys {
         static let playbackSnapshot = "carkaraoke.playbackSnapshot.v1"
-        static let displaySettings = "carkaraoke.displaySettings.v1"
+        static let displaySettings = "carkaraoke.displaySettings.v2"
+        static let legacyDisplaySettings = "carkaraoke.displaySettings.v1"
     }
 
     private let suiteName: String
@@ -54,9 +55,24 @@ public nonisolated final class SharedKaraokeStore: Sendable {
     }
 
     public func loadDisplaySettings() -> KaraokeDisplaySettings {
-        guard let data = defaults.data(forKey: Keys.displaySettings) else {
-            return .default
+        if let data = defaults.data(forKey: Keys.displaySettings),
+           let decoded = try? JSONDecoder().decode(KaraokeDisplaySettings.self, from: data) {
+            return decoded
         }
-        return (try? JSONDecoder().decode(KaraokeDisplaySettings.self, from: data)) ?? .default
+        // One-time migration from v1: preserve typography/offset while resetting pacing to lineByLine.
+        if let legacyData = defaults.data(forKey: Keys.legacyDisplaySettings),
+           let legacy = try? JSONDecoder().decode(KaraokeDisplaySettings.self, from: legacyData) {
+            let migrated = KaraokeDisplaySettings(
+                fontScale: legacy.fontScale,
+                lineCount: legacy.lineCount,
+                previewAppearance: legacy.previewAppearance,
+                syncOffsetMs: legacy.syncOffsetMs,
+                pacingMode: .lineByLine,
+                spotifyPollMode: .responsive
+            )
+            saveDisplaySettings(migrated)
+            return migrated
+        }
+        return .default
     }
 }

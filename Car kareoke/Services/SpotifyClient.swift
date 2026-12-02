@@ -50,14 +50,18 @@ public final class SpotifyClient: NSObject, ObservableObject {
     public static let redirectURI = "carkaraoke://spotify-callback"
     private static let scopes = "user-read-currently-playing user-read-playback-state"
 
-    /// Low-frequency state-check interval: `playbackStartDate + elapsed` drives lyrics locally,
-    /// so we only poll Spotify every 8s to detect track changes, pauses, resumes, or seeks.
-    public static let activePollInterval: TimeInterval = 8.0
-    public static let pausedPollInterval: TimeInterval = 6.0
+    /// Default responsive polling interval; `playbackStartDate + elapsed` drives lyrics locally
+    /// while end-of-track clamping catches song transitions immediately.
+    public static let activePollInterval: TimeInterval = SpotifyPollMode.responsive.activeInterval
+    public static let pausedPollInterval: TimeInterval = SpotifyPollMode.responsive.pausedInterval
+    public static let jitterDeadband: TimeInterval = 0.45
+
+    public var pollMode: SpotifyPollMode = .responsive
 
     @Published public var clientID: String
     @Published public private(set) var isConnected: Bool = false
     @Published public private(set) var isMonitoring: Bool = false
+    @Published public private(set) var isRateLimited: Bool = false
     @Published public private(set) var latestTrack: ExternalTrackInfo?
     @Published public private(set) var statusMessage: String = "Not connected to Spotify"
 
@@ -160,8 +164,30 @@ public final class SpotifyClient: NSObject, ObservableObject {
         stopMonitoring()
         clearAuthTokens()
         latestTrack = nil
+        isRateLimited = false
         consecutiveEmptyPolls = 0
         statusMessage = "Disconnected from Spotify"
+    }
+
+    /// Computes the next poll delay, waking up ~0.5s after the track's expected end
+    /// so song changes load immediately in both Responsive and Battery Saver modes.
+    public nonisolated static func nextPollDelay(
+        for track: ExternalTrackInfo,
+        mode: SpotifyPollMode,
+        at now: Date = Date()
+    ) -> TimeInterval {
+        guard track.isPlaying else {
+            return mode.pausedInterval
+        }
+        let base = mode.activeInterval
+        let remaining = track.duration - track.estimatedCurrentTime(at: now)
+        if remaining <= 0 {
+            return 1.5
+        }
+        if remaining + 0.5 < base {
+            return max(1.2, remaining + 0.5)
+        }
+        return base
     }
 
     // MARK: - Low-Frequency State Monitoring
@@ -177,12 +203,12 @@ public final class SpotifyClient: NSObject, ObservableObject {
         statusMessage = "Checking Spotify playback…"
 
         pollTask = Task { [weak self] in
-            var nextDelaySeconds: Double = Self.activePollInterval
+            var nextDelaySeconds: Double = self?.pollMode.activeInterval ?? Self.activePollInterval
             while !Task.isCancelled {
                 guard let self, self.isConnected else { break }
                 nextDelaySeconds = await self.pollOnce()
                 if !self.isConnected || !self.isMonitoring { break }
-                let nanos = UInt64(max(1.5, nextDelaySeconds) * 1_000_000_000)
+                let nanos = UInt64(max(1.2, nextDelaySeconds) * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanos)
             }
         }
@@ -224,10 +250,11 @@ public final class SpotifyClient: NSObject, ObservableObject {
             let halfRTT = max(0, responseReceivedAt.timeIntervalSince(requestStartedAt)) / 2.0
             let referenceDate = requestStartedAt.addingTimeInterval(halfRTT)
 
-            guard let http = response as? HTTPURLResponse else { return Self.pausedPollInterval }
+            guard let http = response as? HTTPURLResponse else { return pollMode.pausedInterval }
 
             switch http.statusCode {
             case 204:
+                isRateLimited = false
                 consecutiveEmptyPolls += 1
                 // Debounce a single transient 204 (track transition / CarPlay Spotify Connect handoff)
                 // so the lyrics don't flash Standby or zero out mid-transition.
@@ -237,9 +264,10 @@ public final class SpotifyClient: NSObject, ObservableObject {
                 latestTrack = nil
                 statusMessage = "Nothing playing on Spotify right now"
                 onTrackUpdate?(nil)
-                return Self.pausedPollInterval
+                return pollMode.pausedInterval
 
             case 200:
+                isRateLimited = false
                 consecutiveEmptyPolls = 0
                 if let decoded = try Self.decodeCurrentlyPlaying(from: data, capturedAt: referenceDate) {
                     let stabilized = stabilizePlaybackStart(decoded, previous: latestTrack)
@@ -248,15 +276,16 @@ public final class SpotifyClient: NSObject, ObservableObject {
                         ? "Following Spotify: \(stabilized.title)"
                         : "Spotify paused: \(stabilized.title)"
                     onTrackUpdate?(stabilized)
-                    return stabilized.isPlaying ? Self.activePollInterval : Self.pausedPollInterval
+                    return Self.nextPollDelay(for: stabilized, mode: pollMode, at: responseReceivedAt)
                 } else {
                     latestTrack = nil
                     statusMessage = "Unsupported Spotify item (podcast/ad)"
                     onTrackUpdate?(nil)
-                    return Self.pausedPollInterval
+                    return pollMode.pausedInterval
                 }
 
             case 401:
+                isRateLimited = false
                 if refreshToken != nil {
                     do {
                         try await refreshAccessToken()
@@ -270,13 +299,14 @@ public final class SpotifyClient: NSObject, ObservableObject {
                 return 0
 
             case 429:
+                isRateLimited = true
                 let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "8") ?? 8.0
                 statusMessage = "Spotify rate limit — retrying in \(Int(retryAfter))s"
                 return max(retryAfter, 6.0)
 
             default:
                 statusMessage = "Spotify API returned HTTP \(http.statusCode)"
-                return Self.activePollInterval
+                return pollMode.activeInterval
             }
         } catch SpotifyError.unauthorized {
             handlePermanentAuthFailure()
@@ -284,7 +314,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
         } catch {
             // Transient network error (e.g. cellular drop while driving): preserve tokens & retry cleanly.
             statusMessage = "Waiting for connection: \(error.localizedDescription)"
-            return Self.activePollInterval
+            return pollMode.activeInterval
         }
     }
 
@@ -336,9 +366,8 @@ public final class SpotifyClient: NSObject, ObservableObject {
         )
     }
 
-    /// Preserves the existing `playbackStartDate` across polls when the track is unchanged
-    /// and Spotify's reported `progress_ms` is within normal network jitter (< 1.2s),
-    /// preventing micro-stutters while still snapping immediately on real seeks.
+    /// Preserves the existing `playbackStartDate` across polls only for tiny network jitter (< 0.45s),
+    /// allowing minor initial Spotify Connect lag to self-correct while still snapping immediately on seeks.
     private func stabilizePlaybackStart(
         _ incoming: ExternalTrackInfo,
         previous: ExternalTrackInfo?
@@ -353,7 +382,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
         }
 
         let drift = abs(incomingStart.timeIntervalSince(previousStart))
-        guard drift < 1.2 else {
+        guard drift < Self.jitterDeadband else {
             return incoming
         }
 

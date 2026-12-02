@@ -36,9 +36,10 @@ public final class KaraokeAppModel: ObservableObject {
     @Published public private(set) var lastResyncDate: Date?
     @Published public private(set) var lyricsSourceNote: String = ""
     @Published public private(set) var widgetReloadCount: Int = 0
+    @Published public private(set) var widgetReloadsLast24Hours: Int = 0
 
-    /// Optional passenger mode: keeps the iPhone screen awake while CarKaraoke is visible
-    /// so Spotify polling & CarPlay Live Activity updates continue without needing an APNs backend.
+    /// Keeps the iPhone screen awake while CarKaraoke is visible (default ON)
+    /// so Spotify polling & CarPlay Live Activity updates continue without an APNs backend.
     @Published public var keepScreenAwake: Bool {
         didSet {
             UserDefaults.standard.set(keepScreenAwake, forKey: Self.keepAwakePrefKey)
@@ -81,6 +82,10 @@ public final class KaraokeAppModel: ObservableObject {
 
     private static let providerPrefKey = "carkaraoke.lyricsProviderPreference.v1"
     private static let keepAwakePrefKey = "carkaraoke.keepScreenAwake.v1"
+    private static let widgetReloadHistoryKey = "carkaraoke.widgetReloadHistory.v1"
+
+    public static let estimatedDailyWidgetReloadCap = 40
+    public static let highHourlyLiveActivityThreshold = 120
 
     public init(
         store: SharedKaraokeStore = .shared,
@@ -88,8 +93,11 @@ public final class KaraokeAppModel: ObservableObject {
     ) {
         self.store = store
         self.spotifyClient = spotifyClient ?? SpotifyClient()
-        self.settings = store.loadDisplaySettings()
-        self.keepScreenAwake = UserDefaults.standard.bool(forKey: Self.keepAwakePrefKey)
+        let loadedSettings = store.loadDisplaySettings()
+        self.settings = loadedSettings
+        self.spotifyClient.pollMode = loadedSettings.spotifyPollMode
+        self.keepScreenAwake = (UserDefaults.standard.object(forKey: Self.keepAwakePrefKey) as? Bool) ?? true
+        self.widgetReloadsLast24Hours = Self.prunedWidgetReloadTimestamps().count
 
         if let savedRaw = UserDefaults.standard.string(forKey: Self.providerPrefKey),
            let pref = LyricsProviderPreference(rawValue: savedRaw) {
@@ -186,6 +194,29 @@ public final class KaraokeAppModel: ObservableObject {
 
     public var isAppGroupAvailable: Bool {
         store.isAppGroupAvailable
+    }
+
+    public var shouldSuggestVerseChunks: Bool {
+        settings.pacingMode == .lineByLine
+            && liveActivityManager.updatesInLastHour >= Self.highHourlyLiveActivityThreshold
+    }
+
+    /// Quiet, in-app health advisory for estimated iOS/Spotify update limits (no noisy CarPlay banners).
+    public var syncHealthWarning: String? {
+        guard activeSource != nil else { return nil }
+        if activeSource == .spotify, spotifyClient.isRateLimited {
+            return "Spotify rate limit hit — slowing polls briefly"
+        }
+        if liveActivityManager.isActive, !liveActivityManager.areFrequentUpdatesEnabled {
+            return "Turn on More Frequent Updates in iOS Settings → CarKaraoke → Live Activities"
+        }
+        if shouldSuggestVerseChunks {
+            return "High CarPlay update rate (\(liveActivityManager.updatesInLastHour)/hr) — Verse Chunks cuts updates in half"
+        }
+        if widgetReloadsLast24Hours >= Self.estimatedDailyWidgetReloadCap - 5 {
+            return "Approaching daily CarPlay Widget reload budget (\(widgetReloadsLast24Hours)/~\(Self.estimatedDailyWidgetReloadCap) today)"
+        }
+        return nil
     }
 
     // MARK: - Apple Music & Spotify Connections
@@ -348,12 +379,19 @@ public final class KaraokeAppModel: ObservableObject {
             lineCount: newSettings.lineCount,
             previewAppearance: newSettings.previewAppearance,
             syncOffsetMs: newSettings.syncOffsetMs,
-            pacingMode: newSettings.pacingMode
+            pacingMode: newSettings.pacingMode,
+            spotifyPollMode: newSettings.spotifyPollMode
         )
         let offsetChanged = clamped.syncOffsetMs != settings.syncOffsetMs
         let pacingChanged = clamped.pacingMode != settings.pacingMode
+        let pollModeChanged = clamped.spotifyPollMode != settings.spotifyPollMode
 
         settings = clamped
+        spotifyClient.pollMode = clamped.spotifyPollMode
+
+        if pollModeChanged, activeSource == .spotify, spotifyClient.isMonitoring {
+            spotifyClient.startMonitoring()
+        }
 
         if pacingChanged, let song = currentSong {
             rebuildChunks(for: song)
@@ -386,7 +424,17 @@ public final class KaraokeAppModel: ObservableObject {
 
     public func reloadWidgetTimeline() {
         widgetReloadCount += 1
+        var timestamps = Self.prunedWidgetReloadTimestamps()
+        timestamps.append(Date().timeIntervalSince1970)
+        UserDefaults.standard.set(timestamps, forKey: Self.widgetReloadHistoryKey)
+        widgetReloadsLast24Hours = timestamps.count
         WidgetCenter.shared.reloadTimelines(ofKind: AppGroupConfig.widgetKind)
+    }
+
+    private static func prunedWidgetReloadTimestamps(now: Date = Date()) -> [TimeInterval] {
+        let cutoff = now.addingTimeInterval(-86_400).timeIntervalSince1970
+        let saved = (UserDefaults.standard.array(forKey: widgetReloadHistoryKey) as? [TimeInterval]) ?? []
+        return saved.filter { $0 >= cutoff }
     }
 
     public func clearLyricsCache() {
@@ -427,14 +475,32 @@ public final class KaraokeAppModel: ObservableObject {
     private func handleDidEnterBackground() {
         guard activeSource != nil else { return }
         // Push one fresh snapshot anchored to `playbackStartDate` right as we background
-        // so the CarPlay Widget's pre-scheduled verse-chunk timeline advances accurately.
+        // so the CarPlay Widget's pre-scheduled timeline advances accurately.
         persistSnapshot(reloadWidget: true)
+
+        // Tighten Live Activity staleDate to match iOS's ~25s background grace window so
+        // CarPlay/Lock Screen never sit silently frozen if iOS suspends the process.
+        if let song = currentSong, isCurrentlyPlaying {
+            pushLiveActivity(
+                for: song,
+                forceImmediate: true,
+                staleDateOverride: Date().addingTimeInterval(22.0)
+            )
+        }
 
         #if canImport(UIKit)
         endBackgroundGraceTask()
         backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "CarKaraokeLiveSync") { [weak self] in
             Task { @MainActor in
-                self?.endBackgroundGraceTask()
+                guard let self else { return }
+                if self.activeSource != nil, self.liveActivityManager.isActive {
+                    self.liveActivityManager.updateIfNeeded(
+                        state: self.buildBackgroundPausedContentState(for: self.currentSong),
+                        staleDate: nil,
+                        forceImmediate: true
+                    )
+                }
+                self.endBackgroundGraceTask()
             }
         }
         #endif
@@ -679,13 +745,14 @@ public final class KaraokeAppModel: ObservableObject {
     private func pushLiveActivity(
         for song: Song,
         forceImmediate: Bool,
-        ensureActive: Bool = false
+        ensureActive: Bool = false,
+        staleDateOverride: Date? = nil
     ) {
         if settings.pacingMode == .verseChunks, !currentChunks.isEmpty, !forceImmediate {
             let resolved = LyricChunker.resolveChunk(in: currentChunks, at: adjustedPlaybackTime)
             let chunkID = resolved.chunk?.id
-            // In Verse Chunks mode, only push to ActivityKit when entering a NEW chunk (~every 8–12s),
-            // cutting 30-minute Live Activity updates by 3–4× so iOS never throttles mid-drive.
+            // In Verse Chunks mode, only push to ActivityKit when entering a NEW chunk,
+            // cutting Live Activity updates by ~50% for long drives.
             guard chunkID != lastPushedLiveActivityChunkID else { return }
             lastPushedLiveActivityChunkID = chunkID
         } else if settings.pacingMode == .verseChunks, !currentChunks.isEmpty {
@@ -694,11 +761,49 @@ public final class KaraokeAppModel: ObservableObject {
         }
 
         let state = buildContentState(for: song)
+        let staleDate = staleDateOverride ?? nextLiveActivityStaleDate(for: song)
         if ensureActive {
-            liveActivityManager.ensureRunning(with: state)
+            liveActivityManager.ensureRunning(with: state, staleDate: staleDate)
         } else {
-            liveActivityManager.updateIfNeeded(state: state, forceImmediate: forceImmediate)
+            liveActivityManager.updateIfNeeded(
+                state: state,
+                staleDate: staleDate,
+                forceImmediate: forceImmediate
+            )
         }
+    }
+
+    /// Computes a rolling `staleDate` past the next expected lyric/chunk transition so long
+    /// instrumental solos never go stale in the foreground, while a locked/suspended phone
+    /// flips `context.isStale` cleanly instead of staying frozen on an old lyric.
+    private func nextLiveActivityStaleDate(for song: Song, now: Date = Date()) -> Date? {
+        guard isCurrentlyPlaying, !isFetchingLyrics, !song.lyrics.isEmpty else {
+            return nil
+        }
+        let playback = adjustedPlaybackTime
+        let nextTime: TimeInterval?
+        if settings.pacingMode == .verseChunks, !currentChunks.isEmpty {
+            nextTime = currentChunks.first(where: { $0.startTime > playback + 0.05 })?.startTime
+        } else {
+            nextTime = song.lyrics.first(where: { $0.time > playback + 0.05 })?.time
+        }
+        let remaining = max(0, (nextTime ?? currentDuration) - playback)
+        return now.addingTimeInterval(max(remaining + 12.0, 20.0))
+    }
+
+    private func buildBackgroundPausedContentState(for song: Song?) -> KaraokeAttributes.ContentState {
+        KaraokeAttributes.ContentState(
+            previousLine: "",
+            currentLine: "Sync paused",
+            nextLine: "Open CarKaraoke on iPhone to resume",
+            songTitle: song?.title ?? "CarKaraoke",
+            artist: song?.artist ?? (activeSource?.displayName ?? ""),
+            isPlaying: false,
+            fontScale: settings.fontScale,
+            maxVisibleLines: settings.lineCount,
+            playbackStartDate: nil,
+            trackDuration: 0
+        )
     }
 
     private func buildStandbyContentState(source: PlaybackSource) -> KaraokeAttributes.ContentState {

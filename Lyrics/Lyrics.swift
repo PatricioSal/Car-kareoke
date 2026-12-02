@@ -34,7 +34,7 @@ struct CarKaraokeWidgetEntry: TimelineEntry {
 struct CarKaraokeTimelineProvider: TimelineProvider {
     private let store = SharedKaraokeStore.shared
 
-    private static let lineByLineMinSpacing: TimeInterval = 2.5
+    private static let lineByLineMinSpacing: TimeInterval = 2.0
     private static let maxScheduledEntries = 100
 
     func placeholder(in context: Context) -> CarKaraokeWidgetEntry {
@@ -380,6 +380,7 @@ struct CarKaraokeWidgetEntryView: View {
     var body: some View {
         let scale = entry.settings.fontScale
         let lineCount = family == .systemSmall ? min(entry.settings.lineCount, 2) : entry.settings.lineCount
+        let showSecondLine = lineCount >= 2 && !entry.nextLine.isEmpty
 
         VStack(alignment: .leading, spacing: family == .systemSmall ? 4 : 8) {
             HStack(spacing: 6) {
@@ -417,11 +418,11 @@ struct CarKaraokeWidgetEntryView: View {
                     )
                 )
                 .foregroundStyle(primaryColor)
-                .lineLimit(2)
-                .minimumScaleFactor(0.7)
+                .lineLimit(showSecondLine ? 2 : 3)
+                .minimumScaleFactor(0.65)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            if lineCount >= 2, !entry.nextLine.isEmpty {
+            if showSecondLine {
                 Text(entry.nextLine)
                     .font(
                         .system(
@@ -430,8 +431,8 @@ struct CarKaraokeWidgetEntryView: View {
                         )
                     )
                     .foregroundStyle(secondaryColor)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.68)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
 

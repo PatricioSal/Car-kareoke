@@ -116,6 +116,28 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .listRowBackground(KaraokeTheme.surface)
 
+            Picker(
+                "Spotify sync",
+                selection: Binding(
+                    get: { model.settings.spotifyPollMode },
+                    set: { newValue in
+                        var updated = model.settings
+                        updated.spotifyPollMode = newValue
+                        model.updateSettings(updated)
+                    }
+                )
+            ) {
+                ForEach(SpotifyPollMode.allCases) { mode in
+                    Text(mode.displayName).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .listRowBackground(KaraokeTheme.surface)
+
+            Toggle("Keep screen awake", isOn: $model.keepScreenAwake)
+                .tint(KaraokeTheme.amber)
+                .listRowBackground(KaraokeTheme.surface)
+
             Button {
                 Task { await model.resyncNow() }
             } label: {
@@ -142,7 +164,7 @@ struct SettingsView: View {
         } header: {
             Text("Sync timing")
         } footer: {
-            Text("Verse Chunks (~8–12s blocks) cuts Live Activity updates by 3–4× to stay inside iOS budgets and lets CarPlay widgets advance from one timeline reload. Slide +ms if lyrics lag, or -ms if they run early.")
+            Text("Line by Line updates every line cleanly; Verse Chunks pairs short lines (~50% fewer updates) while keeping long verses untruncated. Keep screen awake prevents iOS from suspending CarPlay Live Activity mid-drive.")
         }
     }
 
@@ -251,10 +273,6 @@ struct SettingsView: View {
 
     private var statusSection: some View {
         Section {
-            Toggle("Keep screen awake", isOn: $model.keepScreenAwake)
-                .tint(KaraokeTheme.amber)
-                .listRowBackground(KaraokeTheme.surface)
-
             LabeledContent("Playback anchor") {
                 if let start = model.effectivePlaybackStartDate {
                     Text(start, style: .time)
@@ -282,17 +300,28 @@ struct SettingsView: View {
             }
             .listRowBackground(KaraokeTheme.surface)
 
+            LabeledContent("Frequent updates") {
+                Text(model.liveActivityManager.areFrequentUpdatesEnabled ? "Enabled" : "Off in iOS Settings")
+                    .font(.caption)
+                    .foregroundStyle(model.liveActivityManager.areFrequentUpdatesEnabled ? KaraokeTheme.positive : KaraokeTheme.amber)
+            }
+            .listRowBackground(KaraokeTheme.surface)
+
             LabeledContent("Activity updates") {
-                Text("\(model.liveActivityManager.updateCount)")
+                Text("\(model.liveActivityManager.updateCount) · \(model.liveActivityManager.updatesInLastHour)/hr")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(KaraokeTheme.textSecondary)
             }
             .listRowBackground(KaraokeTheme.surface)
 
-            LabeledContent("Widget reloads") {
-                Text("\(model.widgetReloadCount)")
+            LabeledContent("Widget reloads (24h)") {
+                Text("\(model.widgetReloadsLast24Hours) / ~\(KaraokeAppModel.estimatedDailyWidgetReloadCap) est.")
                     .font(.caption.monospacedDigit())
-                    .foregroundStyle(KaraokeTheme.textSecondary)
+                    .foregroundStyle(
+                        model.widgetReloadsLast24Hours >= KaraokeAppModel.estimatedDailyWidgetReloadCap - 5
+                            ? KaraokeTheme.amber
+                            : KaraokeTheme.textSecondary
+                    )
             }
             .listRowBackground(KaraokeTheme.surface)
 
@@ -304,7 +333,7 @@ struct SettingsView: View {
         } header: {
             Text("Diagnostics")
         } footer: {
-            Text("Enable Keep screen awake if a passenger keeps CarKaraoke mounted so Spotify and CarPlay Live Activity update continuously without a push server. CarPlay widgets schedule one timeline per song to stay within iOS's daily reload budget.")
+            Text("Apple does not expose exact remaining system budgets; counts above are local estimates. If the phone locks, CarPlay Live Activity switches to a paused state until CarKaraoke reopens.")
         }
     }
 

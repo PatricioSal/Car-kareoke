@@ -20,16 +20,19 @@ struct CarKaraokeLiveActivity: Widget {
 
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: KaraokeAttributes.self) { context in
-            CarKaraokeLiveActivityBannerView(state: context.state)
-                .activityBackgroundTint(Self.cockpitStage)
-                .activitySystemActionForegroundColor(Self.textPrimary)
+            CarKaraokeLiveActivityBannerView(
+                state: context.state,
+                isStale: context.isStale
+            )
+            .activityBackgroundTint(Self.cockpitStage)
+            .activitySystemActionForegroundColor(Self.textPrimary)
 
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(context.state.isPlaying ? Self.amber : Self.textMuted)
+                            .fill(context.state.isPlaying && !context.isStale ? Self.amber : Self.textMuted)
                             .frame(width: 6, height: 6)
                         Text(context.state.songTitle)
                             .font(.caption.weight(.medium))
@@ -39,25 +42,37 @@ struct CarKaraokeLiveActivity: Widget {
                 }
 
                 DynamicIslandExpandedRegion(.trailing) {
-                    Text(context.state.isPlaying ? "Live" : "Paused")
+                    Text(context.isStale ? "Paused" : (context.state.isPlaying ? "Live" : "Paused"))
                         .font(.caption2.monospaced())
-                        .foregroundStyle(context.state.isPlaying ? Self.amber : Self.textMuted)
+                        .foregroundStyle(context.state.isPlaying && !context.isStale ? Self.amber : Self.textMuted)
                 }
 
                 DynamicIslandExpandedRegion(.bottom) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(context.state.currentLine)
-                            .font(.system(size: 18 * context.state.fontScale, weight: .semibold))
-                            .foregroundStyle(Self.textPrimary)
-                            .lineLimit(2)
-                            .minimumScaleFactor(0.75)
-
-                        if context.state.maxVisibleLines >= 2, !context.state.nextLine.isEmpty {
-                            Text(context.state.nextLine)
+                        if context.isStale {
+                            Text("Sync paused")
+                                .font(.system(size: 16 * context.state.fontScale, weight: .semibold))
+                                .foregroundStyle(Self.textPrimary)
+                                .lineLimit(1)
+                            Text("Open CarKaraoke on iPhone to resume")
                                 .font(.system(size: 13 * context.state.fontScale, weight: .medium))
                                 .foregroundStyle(Self.textSecondary)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.75)
+                        } else {
+                            let showSecond = context.state.maxVisibleLines >= 2 && !context.state.nextLine.isEmpty
+                            Text(context.state.currentLine)
+                                .font(.system(size: 18 * context.state.fontScale, weight: .semibold))
+                                .foregroundStyle(Self.textPrimary)
+                                .lineLimit(showSecond ? 2 : 3)
+                                .minimumScaleFactor(0.68)
+
+                            if showSecond {
+                                Text(context.state.nextLine)
+                                    .font(.system(size: 13 * context.state.fontScale, weight: .medium))
+                                    .foregroundStyle(Self.textSecondary)
+                                    .lineLimit(2)
+                                    .minimumScaleFactor(0.68)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -84,6 +99,7 @@ private struct CarKaraokeLiveActivityBannerView: View {
     @Environment(\.activityFamily) private var activityFamily
 
     let state: KaraokeAttributes.ContentState
+    let isStale: Bool
 
     private static let amber = Color(red: 0.961, green: 0.620, blue: 0.043)          // #F59E0B
     private static let cockpitStage = Color(red: 0.051, green: 0.051, blue: 0.059)  // #0D0D0F
@@ -95,11 +111,13 @@ private struct CarKaraokeLiveActivityBannerView: View {
         let scale = min(max(state.fontScale, 0.85), 1.45)
         let isCompactCarPlay = activityFamily == .small
         let lines = isCompactCarPlay ? min(state.maxVisibleLines, 2) : min(max(state.maxVisibleLines, 1), 3)
+        let isActivelyPlaying = state.isPlaying && !isStale
+        let showSecondLine = lines >= 2 && !state.nextLine.isEmpty
 
         VStack(alignment: .leading, spacing: isCompactCarPlay ? 4 : 8) {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(state.isPlaying ? Self.amber : Self.textMuted.opacity(0.55))
+                    .fill(isActivelyPlaying ? Self.amber : Self.textMuted.opacity(0.55))
                     .frame(width: 6, height: 6)
 
                 Text(state.songTitle)
@@ -117,28 +135,19 @@ private struct CarKaraokeLiveActivityBannerView: View {
                 Spacer(minLength: 0)
             }
 
-            if lines >= 3, !state.previousLine.isEmpty {
-                Text(state.previousLine)
-                    .font(.system(size: 13 * scale, weight: .regular))
-                    .foregroundStyle(Self.textMuted)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.75)
-            }
-
-            Text(state.currentLine)
-                .font(
-                    .system(
-                        size: (isCompactCarPlay ? 18 : 21) * scale,
-                        weight: .semibold
+            if isStale {
+                Text("Sync paused")
+                    .font(
+                        .system(
+                            size: (isCompactCarPlay ? 17 : 20) * scale,
+                            weight: .semibold
+                        )
                     )
-                )
-                .foregroundStyle(Self.textPrimary)
-                .lineLimit(2)
-                .minimumScaleFactor(0.72)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                    .foregroundStyle(Self.textPrimary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-            if lines >= 2, !state.nextLine.isEmpty {
-                Text(state.nextLine)
+                Text("Open CarKaraoke on iPhone to resume")
                     .font(
                         .system(
                             size: (isCompactCarPlay ? 12 : 14) * scale,
@@ -146,23 +155,57 @@ private struct CarKaraokeLiveActivityBannerView: View {
                         )
                     )
                     .foregroundStyle(Self.textSecondary)
-                    .lineLimit(1)
+                    .lineLimit(2)
                     .minimumScaleFactor(0.75)
                     .frame(maxWidth: .infinity, alignment: .leading)
-            }
+            } else {
+                if lines >= 3, !state.previousLine.isEmpty {
+                    Text(state.previousLine)
+                        .font(.system(size: 13 * scale, weight: .regular))
+                        .foregroundStyle(Self.textMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                }
 
-            if state.isPlaying,
-               let start = state.playbackStartDate,
-               state.trackDuration > 1.0 {
-                let end = start.addingTimeInterval(state.trackDuration)
-                if end > start {
-                    ProgressView(timerInterval: start...end, countsDown: false) {
-                        EmptyView()
-                    } currentValueLabel: {
-                        EmptyView()
+                Text(state.currentLine)
+                    .font(
+                        .system(
+                            size: (isCompactCarPlay ? 18 : 21) * scale,
+                            weight: .semibold
+                        )
+                    )
+                    .foregroundStyle(Self.textPrimary)
+                    .lineLimit(showSecondLine ? 2 : 3)
+                    .minimumScaleFactor(0.65)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                if showSecondLine {
+                    Text(state.nextLine)
+                        .font(
+                            .system(
+                                size: (isCompactCarPlay ? 12 : 14) * scale,
+                                weight: .medium
+                            )
+                        )
+                        .foregroundStyle(Self.textSecondary)
+                        .lineLimit(2)
+                        .minimumScaleFactor(0.68)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if state.isPlaying,
+                   let start = state.playbackStartDate,
+                   state.trackDuration > 1.0 {
+                    let end = start.addingTimeInterval(state.trackDuration)
+                    if end > start {
+                        ProgressView(timerInterval: start...end, countsDown: false) {
+                            EmptyView()
+                        } currentValueLabel: {
+                            EmptyView()
+                        }
+                        .tint(Self.amber)
+                        .padding(.top, 2)
                     }
-                    .tint(Self.amber)
-                    .padding(.top, 2)
                 }
             }
         }

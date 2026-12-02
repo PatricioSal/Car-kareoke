@@ -60,6 +60,10 @@ struct PlayerView: View {
         VStack(alignment: .leading, spacing: 20) {
             telemetryLine
 
+            if let warning = model.syncHealthWarning {
+                syncAdvisoryBanner(warning)
+            }
+
             VStack(alignment: .leading, spacing: 4) {
                 Text(song.title)
                     .font(.system(size: 22, weight: .semibold))
@@ -123,6 +127,43 @@ struct PlayerView: View {
             parts.append("\(sign)\(model.settings.syncOffsetMs) ms")
         }
         return parts.joined(separator: " · ")
+    }
+
+    private func syncAdvisoryBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(KaraokeTheme.amber)
+                .accessibilityHidden(true)
+
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(KaraokeTheme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Spacer(minLength: 4)
+
+            if model.shouldSuggestVerseChunks {
+                Button("Use Chunks") {
+                    var updated = model.settings
+                    updated.pacingMode = .verseChunks
+                    model.updateSettings(updated)
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(KaraokeTheme.amber)
+                .accessibilityLabel("Switch CarPlay pacing to Verse Chunks")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(
+            KaraokeTheme.surface,
+            in: RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: KaraokeTheme.innerRadius, style: .continuous)
+                .strokeBorder(KaraokeTheme.amber.opacity(0.35), lineWidth: 1)
+        )
     }
 
     private func lyricStageCard(song: Song) -> some View {

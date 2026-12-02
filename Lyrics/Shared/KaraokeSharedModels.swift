@@ -61,15 +61,43 @@ public nonisolated struct Song: Identifiable, Codable, Hashable, Sendable {
 // MARK: - Verse / Chunk Pacing (Budget-Friendly CarPlay Engine)
 
 public nonisolated enum LyricPacingMode: String, Codable, CaseIterable, Identifiable, Sendable {
-    case verseChunks
     case lineByLine
+    case verseChunks
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .verseChunks: return "Verse Chunks"
         case .lineByLine: return "Line by Line"
+        case .verseChunks: return "Verse Chunks"
+        }
+    }
+}
+
+public nonisolated enum SpotifyPollMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case responsive
+    case batterySaver
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .responsive: return "Responsive (3.5s)"
+        case .batterySaver: return "Saver (8s)"
+        }
+    }
+
+    public var activeInterval: TimeInterval {
+        switch self {
+        case .responsive: return 3.5
+        case .batterySaver: return 8.0
+        }
+    }
+
+    public var pausedInterval: TimeInterval {
+        switch self {
+        case .responsive: return 5.0
+        case .batterySaver: return 6.0
         }
     }
 }
@@ -103,39 +131,42 @@ public nonisolated struct LyricChunk: Identifiable, Equatable, Hashable, Sendabl
 }
 
 public nonisolated enum LyricChunker {
-    /// Groups sorted `[LyricLine]` into readable 2-line (or up to `maxLinesPerChunk`) chunks
-    /// within `minSpacing`, suppressing sub-1.5s rapid-burst flips while keeping normal lines.
+    /// Groups sorted `[LyricLine]` into readable chunks within `minSpacing` and a character budget
+    /// so long verses stand on their own without truncation and no lyric lines are ever dropped.
     public static func buildChunks(
         from lyrics: [LyricLine],
         minSpacing: TimeInterval = 8.0,
-        maxLinesPerChunk: Int = 2
+        maxLinesPerChunk: Int = 2,
+        maxPrimaryChars: Int = 48,
+        maxCombinedChars: Int = 88
     ) -> [LyricChunk] {
         let sorted = lyrics.sorted { $0.time < $1.time }
         guard !sorted.isEmpty else { return [] }
 
         let clampedMaxLines = min(max(maxLinesPerChunk, 1), 3)
-        let burstFloor = min(minSpacing, 1.5)
         var chunks: [LyricChunk] = []
         var index = 0
 
         while index < sorted.count {
             let chunkStart = sorted[index].time
-            var collected: [String] = [sorted[index].text]
+            let firstText = sorted[index].text
+            var collected: [String] = [firstText]
+            var totalChars = firstText.count
             index += 1
 
-            while index < sorted.count, collected.count < clampedMaxLines {
-                let nextLine = sorted[index]
-                if nextLine.time - chunkStart < minSpacing {
-                    collected.append(nextLine.text)
-                    index += 1
-                } else {
-                    break
+            if firstText.count <= maxPrimaryChars {
+                while index < sorted.count, collected.count < clampedMaxLines {
+                    let nextLine = sorted[index]
+                    let fitsTime = nextLine.time - chunkStart < minSpacing
+                    let fitsLength = totalChars + nextLine.text.count <= maxCombinedChars
+                    if fitsTime && fitsLength {
+                        collected.append(nextLine.text)
+                        totalChars += nextLine.text.count
+                        index += 1
+                    } else {
+                        break
+                    }
                 }
-            }
-
-            // Skip sub-1.5s duplicate/ad-lib bursts immediately after a full chunk so CarPlay doesn't thrash.
-            while index < sorted.count, sorted[index].time - chunkStart < burstFloor {
-                index += 1
             }
 
             chunks.append(
@@ -327,21 +358,25 @@ public nonisolated struct KaraokeDisplaySettings: Codable, Hashable, Sendable {
     /// Sync buffer adjustment in milliseconds (-3000...+3000).
     /// Positive shifts lyrics earlier (fixes lyrics arriving late); negative delays lyrics.
     public var syncOffsetMs: Int
-    /// Pacing mode for CarPlay Live Activity & Widget (`verseChunks` recommended for long drives).
+    /// Pacing mode for CarPlay Live Activity & Widget (`lineByLine` default; `verseChunks` for long drives).
     public var pacingMode: LyricPacingMode
+    /// Spotify polling cadence (`responsive` default; `batterySaver` for lower request rate).
+    public var spotifyPollMode: SpotifyPollMode
 
     public init(
         fontScale: Double = 1.0,
         lineCount: Int = 2,
         previewAppearance: PreviewAppearance = .dark,
         syncOffsetMs: Int = 0,
-        pacingMode: LyricPacingMode = .verseChunks
+        pacingMode: LyricPacingMode = .lineByLine,
+        spotifyPollMode: SpotifyPollMode = .responsive
     ) {
         self.fontScale = min(max(fontScale, 0.85), 1.45)
         self.lineCount = min(max(lineCount, 1), 3)
         self.previewAppearance = previewAppearance
         self.syncOffsetMs = min(max(syncOffsetMs, -3000), 3000)
         self.pacingMode = pacingMode
+        self.spotifyPollMode = spotifyPollMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -350,13 +385,15 @@ public nonisolated struct KaraokeDisplaySettings: Codable, Hashable, Sendable {
         let rawLines = try container.decodeIfPresent(Int.self, forKey: .lineCount) ?? 2
         let rawTheme = try container.decodeIfPresent(PreviewAppearance.self, forKey: .previewAppearance) ?? .dark
         let rawOffset = try container.decodeIfPresent(Int.self, forKey: .syncOffsetMs) ?? 0
-        let rawPacing = try container.decodeIfPresent(LyricPacingMode.self, forKey: .pacingMode) ?? .verseChunks
+        let rawPacing = try container.decodeIfPresent(LyricPacingMode.self, forKey: .pacingMode) ?? .lineByLine
+        let rawPoll = try container.decodeIfPresent(SpotifyPollMode.self, forKey: .spotifyPollMode) ?? .responsive
         self.init(
             fontScale: rawScale,
             lineCount: rawLines,
             previewAppearance: rawTheme,
             syncOffsetMs: rawOffset,
-            pacingMode: rawPacing
+            pacingMode: rawPacing,
+            spotifyPollMode: rawPoll
         )
     }
 
