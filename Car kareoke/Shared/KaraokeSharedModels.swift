@@ -17,9 +17,6 @@ import Foundation
 public enum AppGroupConfig {
     /// Matches Car kareoke/Car kareoke.entitlements.
     public nonisolated static let suiteName = "group.patricios.Car-kareoke"
-
-    /// WidgetKit kind identifier used by both the main app and the widget extension.
-    public nonisolated static let widgetKind = "CarKaraokeLyricsWidget"
 }
 
 // MARK: - Core Lyric & Song Models
@@ -160,13 +157,15 @@ public nonisolated enum LyricChunker {
                 continue
             }
 
-            let nextTime: TimeInterval
+            let span: TimeInterval
             if index + 1 < sorted.count {
-                nextTime = max(sorted[index + 1].time, line.time + 0.8)
+                // Keep every split segment strictly monotonic before the next lyric line.
+                let available = max(0, sorted[index + 1].time - line.time)
+                span = available > 0.05 ? available : 0
             } else {
-                nextTime = max(trackDuration, line.time + 4.0)
+                let end = max(trackDuration, line.time + 4.0)
+                span = max(end - line.time, 0.8)
             }
-            let span = max(nextTime - line.time, 0.8)
             let totalChars = max(parts.reduce(0) { $0 + $1.count }, 1)
             var offsetChars = 0
 
@@ -474,7 +473,7 @@ public nonisolated struct KaraokeAttributes: Sendable {
 extension KaraokeAttributes: ActivityAttributes {}
 #endif
 
-// MARK: - Display Settings & Shared Playback Snapshot
+// MARK: - Display Settings
 
 public nonisolated enum PreviewAppearance: String, Codable, CaseIterable, Identifiable, Sendable {
     case dark
@@ -544,65 +543,4 @@ public nonisolated struct KaraokeDisplaySettings: Codable, Hashable, Sendable {
     }
 
     public static let `default` = KaraokeDisplaySettings()
-}
-
-public nonisolated struct KaraokePlaybackSnapshot: Codable, Hashable, Sendable {
-    public var song: Song?
-    public var currentLineIndex: Int?
-    public var previousLine: String
-    public var currentLine: String
-    public var nextLine: String
-    public var isPlaying: Bool
-    /// Effective wall-clock date corresponding to track time `0:00` (already incorporates `syncOffsetMs`).
-    public var playbackStartDate: Date?
-    public var playbackTime: TimeInterval
-    public var updatedAt: Date
-
-    public init(
-        song: Song? = nil,
-        currentLineIndex: Int? = nil,
-        previousLine: String = "",
-        currentLine: String = "",
-        nextLine: String = "",
-        isPlaying: Bool = false,
-        playbackStartDate: Date? = nil,
-        playbackTime: TimeInterval = 0,
-        updatedAt: Date = Date()
-    ) {
-        self.song = song
-        self.currentLineIndex = currentLineIndex
-        self.previousLine = previousLine
-        self.currentLine = currentLine
-        self.nextLine = nextLine
-        self.isPlaying = isPlaying
-        self.playbackStartDate = playbackStartDate
-        self.playbackTime = playbackTime
-        self.updatedAt = updatedAt
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.song = try container.decodeIfPresent(Song.self, forKey: .song)
-        self.currentLineIndex = try container.decodeIfPresent(Int.self, forKey: .currentLineIndex)
-        self.previousLine = try container.decodeIfPresent(String.self, forKey: .previousLine) ?? ""
-        self.currentLine = try container.decodeIfPresent(String.self, forKey: .currentLine) ?? ""
-        self.nextLine = try container.decodeIfPresent(String.self, forKey: .nextLine) ?? ""
-        self.isPlaying = try container.decodeIfPresent(Bool.self, forKey: .isPlaying) ?? false
-        self.playbackTime = try container.decodeIfPresent(TimeInterval.self, forKey: .playbackTime) ?? 0
-        self.updatedAt = try container.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
-        if let storedStart = try container.decodeIfPresent(Date.self, forKey: .playbackStartDate) {
-            self.playbackStartDate = storedStart
-        } else if self.isPlaying {
-            self.playbackStartDate = self.updatedAt.addingTimeInterval(-self.playbackTime)
-        } else {
-            self.playbackStartDate = nil
-        }
-    }
-
-    public var resolvedPlaybackStartDate: Date? {
-        guard isPlaying else { return nil }
-        return playbackStartDate ?? updatedAt.addingTimeInterval(-playbackTime)
-    }
-
-    public static let empty = KaraokePlaybackSnapshot()
 }

@@ -5,7 +5,7 @@
 //  Connects to Spotify using OAuth 2.0 PKCE via ASWebAuthenticationSession
 //  (no third-party SDK or client secret required), stores tokens in Keychain,
 //  auto-refreshes expired tokens, debounces transient 204 handoffs, and anchors
-//  playback to `playbackStartDate + elapsed` with low-frequency (8s) state polling.
+//  playback to `playbackStartDate + elapsed` with configurable (3.5s / 8s) polling.
 //
 
 import AuthenticationServices
@@ -131,10 +131,19 @@ public final class SpotifyClient: NSObject, ObservableObject {
         }
 
         let callbackURL = try await startWebAuthSession(url: authURL)
-        guard let callbackComponents = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false),
-              let returnedState = callbackComponents.queryItems?.first(where: { $0.name == "state" })?.value,
+        guard let callbackComponents = URLComponents(url: callbackURL, resolvingAgainstBaseURL: false) else {
+            throw SpotifyError.invalidCallback
+        }
+        if let oauthError = callbackComponents.queryItems?.first(where: { $0.name == "error" })?.value {
+            if oauthError == "access_denied" {
+                throw SpotifyError.cancelled
+            }
+            throw SpotifyError.invalidCallback
+        }
+        guard let returnedState = callbackComponents.queryItems?.first(where: { $0.name == "state" })?.value,
               returnedState == state,
-              let code = callbackComponents.queryItems?.first(where: { $0.name == "code" })?.value else {
+              let code = callbackComponents.queryItems?.first(where: { $0.name == "code" })?.value,
+              !code.isEmpty else {
             throw SpotifyError.invalidCallback
         }
 
@@ -208,7 +217,10 @@ public final class SpotifyClient: NSObject, ObservableObject {
                 guard let self, self.isConnected else { break }
                 nextDelaySeconds = await self.pollOnce()
                 if !self.isConnected || !self.isMonitoring { break }
-                let nanos = UInt64(max(1.2, nextDelaySeconds) * 1_000_000_000)
+                let safeDelay = nextDelaySeconds.isFinite
+                    ? min(max(1.2, nextDelaySeconds), 120.0)
+                    : Self.activePollInterval
+                let nanos = UInt64(safeDelay * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: nanos)
             }
         }
@@ -290,7 +302,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
                     do {
                         try await refreshAccessToken()
                         return 1.5
-                    } catch SpotifyError.unauthorized {
+                    } catch SpotifyError.unauthorized, SpotifyError.missingClientID {
                         handlePermanentAuthFailure()
                         return 0
                     }
@@ -300,9 +312,10 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
             case 429:
                 isRateLimited = true
-                let retryAfter = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "8") ?? 8.0
+                let rawRetry = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "8") ?? 8.0
+                let retryAfter = rawRetry.isFinite ? min(max(rawRetry, 6.0), 120.0) : 8.0
                 statusMessage = "Spotify rate limit — retrying in \(Int(retryAfter))s"
-                return max(retryAfter, 6.0)
+                return retryAfter
 
             default:
                 statusMessage = "Spotify API returned HTTP \(http.statusCode)"
@@ -407,6 +420,11 @@ public final class SpotifyClient: NSObject, ObservableObject {
         let refresh_token: String?
     }
 
+    private nonisolated struct OAuthErrorDTO: Decodable {
+        let error: String?
+        let error_description: String?
+    }
+
     private func exchangeAuthorizationCode(
         _ code: String,
         verifier: String,
@@ -414,6 +432,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
     ) async throws {
         var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
         request.httpMethod = "POST"
+        request.timeoutInterval = 12
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Self.formEncodedBody([
             "grant_type": "authorization_code",
@@ -425,8 +444,10 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-            let body = String(data: data, encoding: .utf8) ?? "Unknown error"
-            throw SpotifyError.tokenExchangeFailed(body)
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            let parsed = try? JSONDecoder().decode(OAuthErrorDTO.self, from: data)
+            let reason = parsed?.error_description ?? parsed?.error ?? "HTTP \(statusCode)"
+            throw SpotifyError.tokenExchangeFailed(reason)
         }
 
         let decoded = try JSONDecoder().decode(TokenResponseDTO.self, from: data)
@@ -459,6 +480,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
         var request = URLRequest(url: URL(string: "https://accounts.spotify.com/api/token")!)
         request.httpMethod = "POST"
+        request.timeoutInterval = 12
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
         request.httpBody = Self.formEncodedBody([
             "grant_type": "refresh_token",
@@ -567,7 +589,13 @@ public final class SpotifyClient: NSObject, ObservableObject {
     }
 
     private func startWebAuthSession(url: URL) async throws -> URL {
-        try await withCheckedThrowingContinuation { continuation in
+        #if canImport(UIKit)
+        let hasWindowScene = UIApplication.shared.connectedScenes.contains { $0 is UIWindowScene }
+        guard hasWindowScene else {
+            throw SpotifyError.invalidCallback
+        }
+        #endif
+        return try await withCheckedThrowingContinuation { continuation in
             let session = ASWebAuthenticationSession(
                 url: url,
                 callbackURLScheme: Self.callbackScheme
@@ -589,18 +617,24 @@ public final class SpotifyClient: NSObject, ObservableObject {
         }
     }
 
-    private static func generateCodeVerifier() -> String {
+    internal nonisolated static func generateCodeVerifier() -> String {
         var bytes = [UInt8](repeating: 0, count: 48)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for index in bytes.indices {
+                bytes[index] = UInt8.random(in: 0...255, using: &rng)
+            }
+        }
         return base64URLEncode(Data(bytes))
     }
 
-    private static func generateCodeChallenge(for verifier: String) -> String {
+    internal nonisolated static func generateCodeChallenge(for verifier: String) -> String {
         let digest = SHA256.hash(data: Data(verifier.utf8))
         return base64URLEncode(Data(digest))
     }
 
-    private static func base64URLEncode(_ data: Data) -> String {
+    private nonisolated static func base64URLEncode(_ data: Data) -> String {
         data.base64EncodedString()
             .replacingOccurrences(of: "+", with: "-")
             .replacingOccurrences(of: "/", with: "_")

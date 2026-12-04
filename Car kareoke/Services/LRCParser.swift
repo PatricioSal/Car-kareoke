@@ -150,7 +150,9 @@ public nonisolated enum LRCParser {
             if !value.isEmpty { album = value }
             return true
         case "offset":
-            if let parsedOffset = Double(value) {
+            if let parsedOffset = Double(value),
+               parsedOffset.isFinite,
+               abs(parsedOffset) <= 3_600_000 {
                 offsetMilliseconds = parsedOffset
             }
             return true
@@ -166,11 +168,28 @@ public nonisolated enum LRCParser {
         let colonParts = token.split(separator: ":", omittingEmptySubsequences: false)
         guard colonParts.count == 2 || colonParts.count == 3 else { return nil }
 
-        guard let minutes = Double(colonParts[0]), minutes >= 0 else { return nil }
+        let minutePart = colonParts[0]
+        guard !minutePart.isEmpty,
+              minutePart.count <= 6,
+              minutePart.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let minutes = Double(minutePart),
+              minutes.isFinite,
+              minutes >= 0 else {
+            return nil
+        }
 
         if colonParts.count == 3 {
             // Format mm:ss:xx (centiseconds or milliseconds separated by colon)
-            guard let seconds = Double(colonParts[1]), seconds >= 0, seconds < 60 else { return nil }
+            let secPart = colonParts[1]
+            guard !secPart.isEmpty,
+                  secPart.count <= 2,
+                  secPart.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let seconds = Double(secPart),
+                  seconds.isFinite,
+                  seconds >= 0,
+                  seconds < 60 else {
+                return nil
+            }
             let fracString = String(colonParts[2])
             guard let fracValue = parseFractionalSeconds(fracString) else { return nil }
             return minutes * 60.0 + seconds + fracValue
@@ -179,7 +198,16 @@ public nonisolated enum LRCParser {
             let secPart = String(colonParts[1])
             let dotParts = secPart.split(separator: ".", omittingEmptySubsequences: false)
             guard dotParts.count == 1 || dotParts.count == 2 else { return nil }
-            guard let seconds = Double(dotParts[0]), seconds >= 0, seconds < 60 else { return nil }
+            let wholeSec = dotParts[0]
+            guard !wholeSec.isEmpty,
+                  wholeSec.count <= 2,
+                  wholeSec.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let seconds = Double(wholeSec),
+                  seconds.isFinite,
+                  seconds >= 0,
+                  seconds < 60 else {
+                return nil
+            }
 
             if dotParts.count == 2 {
                 guard let fracValue = parseFractionalSeconds(String(dotParts[1])) else { return nil }
@@ -190,9 +218,12 @@ public nonisolated enum LRCParser {
     }
 
     private static func parseFractionalSeconds(_ digits: String) -> TimeInterval? {
-        guard !digits.isEmpty, digits.allSatisfy(\.isNumber) else { return nil }
-        guard let intValue = Double(digits) else { return nil }
-        let divisor = pow(10.0, Double(digits.count))
-        return intValue / divisor
+        guard !digits.isEmpty, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        // Cap at 9 digits (nanosecond precision) so oversized inputs cannot overflow pow(10, count) to inf/NaN.
+        let capped = String(digits.prefix(9))
+        guard let intValue = Double(capped), intValue.isFinite else { return nil }
+        let divisor = pow(10.0, Double(capped.count))
+        let result = intValue / divisor
+        return result.isFinite ? result : nil
     }
 }

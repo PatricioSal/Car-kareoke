@@ -197,7 +197,9 @@ public nonisolated final class LyricsLookupService: Sendable {
             let lhsSynced = !(lhs.syncedLyrics ?? "").isEmpty
             let rhsSynced = !(rhs.syncedLyrics ?? "").isEmpty
             if lhsSynced != rhsSynced { return lhsSynced }
-            if let targetDuration = duration, let lDur = lhs.duration, let rDur = rhs.duration {
+            if let targetDuration = duration, targetDuration.isFinite,
+               let lDur = lhs.duration, lDur.isFinite,
+               let rDur = rhs.duration, rDur.isFinite {
                 return abs(lDur - targetDuration) < abs(rDur - targetDuration)
             }
             return false
@@ -297,7 +299,9 @@ public nonisolated final class LyricsLookupService: Sendable {
             apiKey: apiKey,
             extra: [URLQueryItem(name: "subtitle_format", value: "lrc")]
         ) {
-            let (data, response) = try await performRequest(URLRequest(url: syncedURL))
+            var syncedRequest = URLRequest(url: syncedURL)
+            syncedRequest.timeoutInterval = 10
+            let (data, response) = try await performRequest(syncedRequest)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let decoded = try? JSONDecoder().decode(MusixmatchSubtitleResponse.self, from: data),
                let lrcBody = decoded.message?.body?.subtitle?.subtitle_body {
@@ -322,7 +326,9 @@ public nonisolated final class LyricsLookupService: Sendable {
             apiKey: apiKey,
             extra: []
         ) {
-            let (data, response) = try await performRequest(URLRequest(url: plainURL))
+            var plainRequest = URLRequest(url: plainURL)
+            plainRequest.timeoutInterval = 10
+            let (data, response) = try await performRequest(plainRequest)
             if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
                let decoded = try? JSONDecoder().decode(MusixmatchLyricsResponse.self, from: data),
                let rawBody = decoded.message?.body?.lyrics?.lyrics_body {
@@ -364,12 +370,30 @@ public nonisolated final class LyricsLookupService: Sendable {
         return components?.url
     }
 
+    private static let maxResponseBytes = 2_000_000
+
     private func performRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
         do {
-            return try await session.data(for: request)
+            let (data, response) = try await session.data(for: request)
+            guard data.count <= Self.maxResponseBytes else {
+                throw LyricsLookupError.networkError("Response exceeded maximum allowed size.")
+            }
+            return (data, response)
+        } catch let error as LyricsLookupError {
+            throw error
         } catch {
-            throw LyricsLookupError.networkError(error.localizedDescription)
+            // Strip any query parameters (such as a Musixmatch apikey) before surfacing network errors.
+            let sanitized = Self.redactQueryStrings(in: error.localizedDescription)
+            throw LyricsLookupError.networkError(sanitized)
         }
+    }
+
+    internal static func redactQueryStrings(in message: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"(https?://[^\s?]+)\?[^\s\"']+"#) else {
+            return message
+        }
+        let range = NSRange(message.startIndex..<message.endIndex, in: message)
+        return regex.stringByReplacingMatches(in: message, range: range, withTemplate: "$1?[redacted]")
     }
 
     // MARK: - On-Disk Cache

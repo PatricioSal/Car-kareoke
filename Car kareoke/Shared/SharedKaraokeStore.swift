@@ -1,9 +1,8 @@
 //
 //  SharedKaraokeStore.swift
-//  Car kareoke (Shared between Car kareoke and LyricsExtension)
+//  Car kareoke
 //
-//  Shares current song, lyrics, playback snapshot, and display/sync settings via
-//  App Group UserDefaults(suiteName:).
+//  Persists display and sync settings in the App Group UserDefaults suite.
 //
 
 import Foundation
@@ -12,7 +11,6 @@ public nonisolated final class SharedKaraokeStore: Sendable {
     public static let shared = SharedKaraokeStore()
 
     private enum Keys {
-        static let playbackSnapshot = "carkaraoke.playbackSnapshot.v1"
         static let displaySettings = "carkaraoke.displaySettings.v2"
         static let legacyDisplaySettings = "carkaraoke.displaySettings.v1"
     }
@@ -29,23 +27,6 @@ public nonisolated final class SharedKaraokeStore: Sendable {
 
     private var defaults: UserDefaults {
         UserDefaults(suiteName: suiteName) ?? .standard
-    }
-
-    public func savePlaybackSnapshot(_ snapshot: KaraokePlaybackSnapshot) {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        if let data = try? encoder.encode(snapshot) {
-            defaults.set(data, forKey: Keys.playbackSnapshot)
-        }
-    }
-
-    public func loadPlaybackSnapshot() -> KaraokePlaybackSnapshot {
-        guard let data = defaults.data(forKey: Keys.playbackSnapshot) else {
-            return .empty
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        return (try? decoder.decode(KaraokePlaybackSnapshot.self, from: data)) ?? .empty
     }
 
     public func saveDisplaySettings(_ settings: KaraokeDisplaySettings) {

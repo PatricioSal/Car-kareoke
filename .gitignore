@@ -69,7 +69,10 @@ ModuleCache/
 *.swiftmodule
 *.swiftdoc
 
-# --- Local Audio, Lyric Files, Logs & Temp Files ---
+# --- Local Audio, Video, Demo Exports, Lyric Files, Logs & Temp Files ---
+demo_exports/
+*.mp4
+*.mov
 *.lrc
 *.mp3
 *.m4a

@@ -34,7 +34,14 @@ public final class KaraokeAppModel: ObservableObject {
             }
         }
     }
-    @Published public var alertMessage: String?
+    @Published public var alertMessage: String? {
+        didSet {
+            if alertMessage != nil {
+                cancelAutoDim()
+                setDimmed(false)
+            }
+        }
+    }
 
     @Published public private(set) var activeSource: PlaybackSource?
     @Published public private(set) var externalTrack: ExternalTrackInfo?
@@ -216,7 +223,7 @@ public final class KaraokeAppModel: ObservableObject {
     }
 
     /// Effective wall-clock date corresponding to track `0:00` (already shifted by `syncOffsetMs`),
-    /// shared with both the CarPlay Widget timeline and the Live Activity progress bar.
+    /// shared with the Live Activity progress bar.
     public var effectivePlaybackStartDate: Date? {
         guard isCurrentlyPlaying else { return nil }
         if let resumeStart = manualResumeStartDate {
@@ -570,8 +577,16 @@ public final class KaraokeAppModel: ObservableObject {
             rebuildChunks(for: song)
         }
 
-        if offsetChanged, activeSource != nil {
-            syncEngine.update(for: adjustedPlaybackTime, forceNotify: true)
+        if offsetChanged {
+            let deltaSeconds = newSettings.syncOffsetSeconds - oldSettings.syncOffsetSeconds
+            if isManuallyPaused {
+                manualPausedProgress = min(max(0, manualPausedProgress + deltaSeconds), currentDuration)
+            } else if let resumeStart = manualResumeStartDate {
+                manualResumeStartDate = resumeStart.addingTimeInterval(-deltaSeconds)
+            }
+            if activeSource != nil {
+                syncEngine.update(for: adjustedPlaybackTime, forceNotify: true)
+            }
         }
 
         settingsPublishTask?.cancel()
@@ -907,8 +922,7 @@ public final class KaraokeAppModel: ObservableObject {
             self.alertMessage = message
         }
 
-        // Fires only when the active lyric line changes; never rewrites App Group UserDefaults here
-        // since the widget already computes lines from `playbackStartDate` saved once per song/seek/pause.
+        // Fires only when the active lyric line changes so Live Activity updates stay minimal.
         syncEngine.onWindowChange = { [weak self] _ in
             guard let self, let song = self.currentSong else { return }
             self.pushLiveActivity(for: song, forceImmediate: false)
