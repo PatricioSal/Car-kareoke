@@ -168,6 +168,34 @@ public final class AppleMusicMonitor: ObservableObject {
         return latestTrack?.estimatedCurrentTime() ?? 0
     }
 
+    /// Preserves `playbackStartDate` across 1.5s heartbeats within a 0.45s deadband so
+    /// the Live Activity `ProgressView(timerInterval:)` isn't torn down and rebuilt every line.
+    internal nonisolated static func stabilizedTrack(
+        _ incoming: ExternalTrackInfo,
+        previous: ExternalTrackInfo?
+    ) -> ExternalTrackInfo {
+        guard let previous,
+              previous.trackKey == incoming.trackKey,
+              previous.isPlaying,
+              incoming.isPlaying,
+              let previousStart = previous.playbackStartDate,
+              let incomingStart = incoming.playbackStartDate,
+              abs(incomingStart.timeIntervalSince(previousStart)) < 0.45 else {
+            return incoming
+        }
+        return ExternalTrackInfo(
+            source: incoming.source,
+            title: incoming.title,
+            artist: incoming.artist,
+            album: incoming.album,
+            duration: incoming.duration,
+            progress: incoming.progress,
+            isPlaying: incoming.isPlaying,
+            capturedAt: incoming.capturedAt,
+            playbackStartDate: previousStart
+        )
+    }
+
     public func pollSystemPlayer() {
         #if os(iOS)
         let player = MPMusicPlayerController.systemMusicPlayer
@@ -185,7 +213,7 @@ public final class AppleMusicMonitor: ObservableObject {
         let progress = (rawTime.isFinite && rawTime >= 0) ? rawTime : 0
         let playing = player.playbackState == .playing
 
-        let info = ExternalTrackInfo(
+        let rawInfo = ExternalTrackInfo(
             source: .appleMusic,
             title: title,
             artist: artist,
@@ -195,6 +223,7 @@ public final class AppleMusicMonitor: ObservableObject {
             isPlaying: playing,
             capturedAt: Date()
         )
+        let info = Self.stabilizedTrack(rawInfo, previous: latestTrack)
 
         latestTrack = info
         statusMessage = playing

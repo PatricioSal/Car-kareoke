@@ -3,7 +3,8 @@
 //  Car kareoke
 //
 //  Manages a single long-lived ActivityKit Live Activity session for CarPlay
-//  Dashboard and Lock Screen with a 0.65s rate limiter.
+//  Dashboard and Lock Screen with a 0.65s rate limiter and a single-slot
+//  latest-wins coalescer so throttled ActivityKit updates never back up.
 //
 
 #if os(iOS)
@@ -12,22 +13,74 @@ import ActivityKit
 import Combine
 import Foundation
 
+/// Single-slot latest-wins serial executor: while one async update is in flight,
+/// any newer payloads overwrite the single pending slot so superseded lyric lines
+/// are dropped instead of queuing behind throttled ActivityKit IPC calls.
+@MainActor
+internal final class LatestWinsSerialExecutor<Payload: Sendable> {
+    private let execute: @MainActor (Payload) async -> Void
+    private var queued: Payload?
+    private var drainTask: Task<Void, Never>?
+    internal private(set) var droppedCount: Int = 0
+
+    internal var pendingPayload: Payload? {
+        queued
+    }
+
+    init(execute: @escaping @MainActor (Payload) async -> Void) {
+        self.execute = execute
+    }
+
+    func enqueue(_ payload: Payload) {
+        if queued != nil {
+            droppedCount += 1
+        }
+        queued = payload
+        guard drainTask == nil else { return }
+        drainTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.drainTask = nil }
+            while !Task.isCancelled, let next = self.queued {
+                self.queued = nil
+                await self.execute(next)
+            }
+        }
+    }
+
+    func clearQueued() {
+        queued = nil
+    }
+
+    func waitForInFlight() async {
+        await drainTask?.value
+    }
+}
+
 @MainActor
 public final class LiveActivityManager: ObservableObject {
     @Published public private(set) var isActive: Bool = false
     @Published public private(set) var updateCount: Int = 0
     @Published public private(set) var updatesInLastHour: Int = 0
+    @Published public private(set) var droppedUpdateCount: Int = 0
+    @Published public private(set) var lastUpdateLatencyMs: Int = 0
 
     private static let sessionID = "carkaraoke-live-session"
-    private let minimumUpdateInterval: TimeInterval = 0.65
 
     #if os(iOS)
+    private nonisolated struct PendingDispatch: Sendable {
+        let state: KaraokeAttributes.ContentState
+        let staleDate: Date?
+        let forceStaleCheck: Bool
+    }
+
     private var currentActivity: Activity<KaraokeAttributes>?
-    private var inFlightUpdateTask: Task<Void, Never>?
+    private var updateExecutor: LatestWinsSerialExecutor<PendingDispatch>?
+    private var endTask: Task<Void, Never>?
     #endif
     private var lastSentState: KaraokeAttributes.ContentState?
     private var lastSentStaleDate: Date?
     private var lastUpdateDate: Date = .distantPast
+    private var lastIPCDuration: TimeInterval = 0
     private var recentUpdateTimestamps: [Date] = []
     private var pendingState: KaraokeAttributes.ContentState?
     private var pendingStaleDate: Date?
@@ -44,6 +97,67 @@ public final class LiveActivityManager: ObservableObject {
 
     deinit {
         pendingUpdateTask?.cancel()
+    }
+
+    /// Ignores sub-second `playbackStartDate` jitter when all visible lyric text and
+    /// playback metadata are unchanged so ActivityKit budget is never wasted on no-ops.
+    internal nonisolated static func hasMeaningfulChange(
+        from previous: KaraokeAttributes.ContentState?,
+        to next: KaraokeAttributes.ContentState
+    ) -> Bool {
+        guard let previous else { return true }
+        if previous.previousLine != next.previousLine ||
+            previous.currentLine != next.currentLine ||
+            previous.nextLine != next.nextLine ||
+            previous.songTitle != next.songTitle ||
+            previous.artist != next.artist ||
+            previous.isPlaying != next.isPlaying ||
+            previous.fontScale != next.fontScale ||
+            previous.maxVisibleLines != next.maxVisibleLines ||
+            previous.isVerseBlock != next.isVerseBlock ||
+            abs(previous.trackDuration - next.trackDuration) > 0.5 {
+            return true
+        }
+        switch (previous.playbackStartDate, next.playbackStartDate) {
+        case (nil, nil):
+            return false
+        case let (lhs?, rhs?):
+            return abs(lhs.timeIntervalSince(rhs)) >= 0.75
+        default:
+            return true
+        }
+    }
+
+    internal nonisolated static func hasMeaningfulStaleChange(
+        from previous: Date?,
+        to next: Date?
+    ) -> Bool {
+        switch (previous, next) {
+        case (nil, nil):
+            return false
+        case let (lhs?, rhs?):
+            return abs(lhs.timeIntervalSince(rhs)) >= 5.0
+        default:
+            return true
+        }
+    }
+
+    /// Adapts minimum spacing between ActivityKit IPC writes to keep CarPlay responsive
+    /// across multi-song drives without triggering sustained `chronod` throttling.
+    internal nonisolated static func adaptiveMinimumInterval(
+        updatesInLast3Minutes: Int,
+        lastIPCDuration: TimeInterval
+    ) -> TimeInterval {
+        var interval: TimeInterval = 0.85
+        if updatesInLast3Minutes >= 45 {
+            interval = 1.6
+        } else if updatesInLast3Minutes >= 30 {
+            interval = 1.15
+        }
+        if lastIPCDuration >= 0.5 {
+            interval = max(interval, min(lastIPCDuration * 1.25, 3.0))
+        }
+        return interval
     }
 
     public var areActivitiesEnabled: Bool {
@@ -85,6 +199,7 @@ public final class LiveActivityManager: ObservableObject {
         pendingUpdateTask = nil
         pendingState = nil
         pendingStaleDate = nil
+        updateExecutor?.clearQueued()
 
         let attributes = KaraokeAttributes(songID: Self.sessionID)
         let content = ActivityContent(state: initialState, staleDate: staleDate)
@@ -109,8 +224,8 @@ public final class LiveActivityManager: ObservableObject {
         #endif
     }
 
-    /// Pushes a Live Activity update only when `state` differs from the last sent state
-    /// (or when `forceImmediate` updates `staleDate`, e.g., on entering background).
+    /// Pushes a Live Activity update only when `state` meaningfully differs from the latest
+    /// queued/sent state (or when `forceImmediate` materially shifts `staleDate`).
     public func updateIfNeeded(
         state: KaraokeAttributes.ContentState,
         staleDate: Date? = nil,
@@ -124,35 +239,39 @@ public final class LiveActivityManager: ObservableObject {
         currentActivity = activity
         isActive = true
 
-        let stateChanged = state != lastSentState
-        let staleChanged = forceImmediate && staleDate != lastSentStaleDate
+        let baselineState = updateExecutor?.pendingPayload?.state ?? lastSentState
+        let baselineStale = updateExecutor?.pendingPayload?.staleDate ?? lastSentStaleDate
+        let stateChanged = Self.hasMeaningfulChange(from: baselineState, to: state)
+        let staleChanged = forceImmediate && Self.hasMeaningfulStaleChange(from: baselineStale, to: staleDate)
         guard stateChanged || staleChanged else { return }
 
-        let elapsed = Date().timeIntervalSince(lastUpdateDate)
-        if forceImmediate || elapsed >= minimumUpdateInterval {
+        let now = Date()
+        let minInterval = effectiveMinimumUpdateInterval(at: now)
+        let elapsed = now.timeIntervalSince(lastUpdateDate)
+        if forceImmediate || elapsed >= minInterval {
             pendingUpdateTask?.cancel()
             pendingUpdateTask = nil
             pendingState = nil
             pendingStaleDate = nil
-            dispatchUpdate(state, staleDate: staleDate, on: activity)
+            dispatchUpdate(state, staleDate: staleDate, forceStaleCheck: forceImmediate)
         } else {
             pendingState = state
             pendingStaleDate = staleDate
             pendingUpdateTask?.cancel()
-            let delayNanoseconds = UInt64((minimumUpdateInterval - elapsed) * 1_000_000_000)
+            let remainingDelay = max(0.05, minInterval - elapsed)
+            let delayNanoseconds = UInt64(remainingDelay * 1_000_000_000)
             pendingUpdateTask = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: delayNanoseconds)
                 guard !Task.isCancelled, let self else { return }
                 guard let latest = self.pendingState,
                       let active = self.currentActivity,
-                      active.activityState == .active,
-                      latest != self.lastSentState else {
+                      active.activityState == .active else {
                     return
                 }
                 let latestStale = self.pendingStaleDate
                 self.pendingState = nil
                 self.pendingStaleDate = nil
-                self.dispatchUpdate(latest, staleDate: latestStale, on: active)
+                self.dispatchUpdate(latest, staleDate: latestStale, forceStaleCheck: false)
             }
         }
         #endif
@@ -165,16 +284,21 @@ public final class LiveActivityManager: ObservableObject {
         pendingStaleDate = nil
 
         #if os(iOS)
+        updateExecutor?.clearQueued()
+        let activeExecutor = updateExecutor
         let activitiesToEnd = Activity<KaraokeAttributes>.activities
         currentActivity = nil
         lastSentState = nil
         lastSentStaleDate = nil
+        lastIPCDuration = 0
+        lastUpdateLatencyMs = 0
         isActive = false
 
         guard !activitiesToEnd.isEmpty else { return }
-        let previous = inFlightUpdateTask
-        inFlightUpdateTask = Task {
-            await previous?.value
+        let previousEnd = endTask
+        endTask = Task {
+            await previousEnd?.value
+            await activeExecutor?.waitForInFlight()
             for activity in activitiesToEnd {
                 await activity.end(nil, dismissalPolicy: .immediate)
             }
@@ -182,8 +306,21 @@ public final class LiveActivityManager: ObservableObject {
         #else
         lastSentState = nil
         lastSentStaleDate = nil
+        lastIPCDuration = 0
+        lastUpdateLatencyMs = 0
         isActive = false
         #endif
+    }
+
+    private func effectiveMinimumUpdateInterval(at now: Date = Date()) -> TimeInterval {
+        let cutoff = now.addingTimeInterval(-180)
+        let recent3MinCount = recentUpdateTimestamps.reduce(into: 0) { count, timestamp in
+            if timestamp >= cutoff { count += 1 }
+        }
+        return Self.adaptiveMinimumInterval(
+            updatesInLast3Minutes: recent3MinCount,
+            lastIPCDuration: lastIPCDuration
+        )
     }
 
     private func recordUpdate(at now: Date) {
@@ -199,18 +336,47 @@ public final class LiveActivityManager: ObservableObject {
     private func dispatchUpdate(
         _ state: KaraokeAttributes.ContentState,
         staleDate: Date?,
-        on activity: Activity<KaraokeAttributes>
+        forceStaleCheck: Bool
     ) {
-        lastSentState = state
-        lastSentStaleDate = staleDate
-        recordUpdate(at: Date())
+        let executor = ensureUpdateExecutor()
+        executor.enqueue(
+            PendingDispatch(
+                state: state,
+                staleDate: staleDate,
+                forceStaleCheck: forceStaleCheck
+            )
+        )
+        droppedUpdateCount = executor.droppedCount
+    }
 
-        let content = ActivityContent(state: state, staleDate: staleDate)
-        let previous = inFlightUpdateTask
-        inFlightUpdateTask = Task {
-            await previous?.value
-            await activity.update(content)
+    private func ensureUpdateExecutor() -> LatestWinsSerialExecutor<PendingDispatch> {
+        if let existing = updateExecutor {
+            return existing
         }
+        let executor = LatestWinsSerialExecutor<PendingDispatch> { [weak self] payload in
+            guard let self,
+                  let active = self.currentActivity,
+                  active.activityState == .active else {
+                return
+            }
+            let stateChanged = Self.hasMeaningfulChange(from: self.lastSentState, to: payload.state)
+            let staleChanged = payload.forceStaleCheck
+                && Self.hasMeaningfulStaleChange(from: self.lastSentStaleDate, to: payload.staleDate)
+            guard stateChanged || staleChanged else { return }
+
+            self.lastSentState = payload.state
+            self.lastSentStaleDate = payload.staleDate
+            self.recordUpdate(at: Date())
+
+            let content = ActivityContent(state: payload.state, staleDate: payload.staleDate)
+            let ipcStart = Date()
+            await active.update(content)
+            let duration = max(0, Date().timeIntervalSince(ipcStart))
+            self.lastIPCDuration = duration
+            self.lastUpdateLatencyMs = Int((duration * 1000.0).rounded())
+        }
+        updateExecutor = executor
+        return executor
     }
     #endif
 }

@@ -55,6 +55,9 @@ public final class SpotifyClient: NSObject, ObservableObject {
     public static let activePollInterval: TimeInterval = SpotifyPollMode.responsive.activeInterval
     public static let pausedPollInterval: TimeInterval = SpotifyPollMode.responsive.pausedInterval
     public static let jitterDeadband: TimeInterval = 0.45
+    public static let frozenProgressThreshold: TimeInterval = 0.05
+    public static let backwardSeekThreshold: TimeInterval = 0.25
+    public static let highRTTThreshold: TimeInterval = 3.0
 
     public var pollMode: SpotifyPollMode = .responsive
 
@@ -76,6 +79,8 @@ public final class SpotifyClient: NSObject, ObservableObject {
     private var inFlightPollTask: Task<Double, Never>?
     private var inFlightRefreshTask: Task<Void, Error>?
     private var consecutiveEmptyPolls: Int = 0
+    private var pendingBackwardAnchor: Date?
+    private var pendingForceReanchor: Bool = false
     private let session: URLSession
 
     public init(session: URLSession = .shared) {
@@ -175,6 +180,8 @@ public final class SpotifyClient: NSObject, ObservableObject {
         latestTrack = nil
         isRateLimited = false
         consecutiveEmptyPolls = 0
+        pendingBackwardAnchor = nil
+        pendingForceReanchor = false
         statusMessage = "Disconnected from Spotify"
     }
 
@@ -209,6 +216,8 @@ public final class SpotifyClient: NSObject, ObservableObject {
         stopMonitoring()
         isMonitoring = true
         consecutiveEmptyPolls = 0
+        pendingBackwardAnchor = nil
+        pendingForceReanchor = false
         statusMessage = "Checking Spotify playback…"
 
         pollTask = Task { [weak self] in
@@ -233,8 +242,12 @@ public final class SpotifyClient: NSObject, ObservableObject {
     }
 
     /// Coalesces overlapping polls (background loop + Resync) so only one HTTP request runs at a time.
+    /// Pass `forceReanchor: true` from explicit user Resync to accept Spotify's fresh position immediately.
     @discardableResult
-    public func pollOnce() async -> Double {
+    public func pollOnce(forceReanchor: Bool = false) async -> Double {
+        if forceReanchor {
+            pendingForceReanchor = true
+        }
         if let existing = inFlightPollTask {
             return await existing.value
         }
@@ -249,18 +262,23 @@ public final class SpotifyClient: NSObject, ObservableObject {
     }
 
     private func performPollOnce() async -> Double {
+        defer { pendingForceReanchor = false }
         do {
             let token = try await validAccessToken()
-            var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/currently-playing")!)
+            var request = URLRequest(
+                url: URL(string: "https://api.spotify.com/v1/me/player/currently-playing")!,
+                cachePolicy: .reloadIgnoringLocalCacheData,
+                timeoutInterval: 10
+            )
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-            request.timeoutInterval = 10
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
 
             let requestStartedAt = Date()
             let (data, response) = try await session.data(for: request)
             let responseReceivedAt = Date()
+            let rtt = max(0, responseReceivedAt.timeIntervalSince(requestStartedAt))
             // Midpoint compensates for HTTP round-trip latency when anchoring playbackStartDate.
-            let halfRTT = max(0, responseReceivedAt.timeIntervalSince(requestStartedAt)) / 2.0
-            let referenceDate = requestStartedAt.addingTimeInterval(halfRTT)
+            let referenceDate = requestStartedAt.addingTimeInterval(rtt / 2.0)
 
             guard let http = response as? HTTPURLResponse else { return pollMode.pausedInterval }
 
@@ -274,6 +292,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
                     return 2.0
                 }
                 latestTrack = nil
+                pendingBackwardAnchor = nil
                 statusMessage = "Nothing playing on Spotify right now"
                 onTrackUpdate?(nil)
                 return pollMode.pausedInterval
@@ -281,8 +300,14 @@ public final class SpotifyClient: NSObject, ObservableObject {
             case 200:
                 isRateLimited = false
                 consecutiveEmptyPolls = 0
+                let forceReanchor = pendingForceReanchor
                 if let decoded = try Self.decodeCurrentlyPlaying(from: data, capturedAt: referenceDate) {
-                    let stabilized = stabilizePlaybackStart(decoded, previous: latestTrack)
+                    let stabilized = stabilizePlaybackStart(
+                        decoded,
+                        previous: latestTrack,
+                        rtt: rtt,
+                        forceReanchor: forceReanchor
+                    )
                     latestTrack = stabilized
                     statusMessage = stabilized.isPlaying
                         ? "Following Spotify: \(stabilized.title)"
@@ -291,6 +316,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
                     return Self.nextPollDelay(for: stabilized, mode: pollMode, at: responseReceivedAt)
                 } else {
                     latestTrack = nil
+                    pendingBackwardAnchor = nil
                     statusMessage = "Unsupported Spotify item (podcast/ad)"
                     onTrackUpdate?(nil)
                     return pollMode.pausedInterval
@@ -379,11 +405,14 @@ public final class SpotifyClient: NSObject, ObservableObject {
         )
     }
 
-    /// Preserves the existing `playbackStartDate` across polls only for tiny network jitter (< 0.45s),
-    /// allowing minor initial Spotify Connect lag to self-correct while still snapping immediately on seeks.
-    private func stabilizePlaybackStart(
+    /// Guards `playbackStartDate` against stale/frozen/lagging Spotify Connect responses
+    /// while snapping immediately on forward corrections, genuine backward seeks/restarts,
+    /// confirmed audio stalls, or explicit user Resync.
+    internal func stabilizePlaybackStart(
         _ incoming: ExternalTrackInfo,
-        previous: ExternalTrackInfo?
+        previous: ExternalTrackInfo?,
+        rtt: TimeInterval = 0,
+        forceReanchor: Bool = false
     ) -> ExternalTrackInfo {
         guard let previous,
               previous.trackKey == incoming.trackKey,
@@ -391,14 +420,92 @@ public final class SpotifyClient: NSObject, ObservableObject {
               incoming.isPlaying,
               let previousStart = previous.playbackStartDate,
               let incomingStart = incoming.playbackStartDate else {
+            pendingBackwardAnchor = nil
             return incoming
         }
 
-        let drift = abs(incomingStart.timeIntervalSince(previousStart))
-        guard drift < Self.jitterDeadband else {
+        if forceReanchor {
+            pendingBackwardAnchor = nil
             return incoming
         }
 
+        let elapsedBetweenPolls = incoming.capturedAt.timeIntervalSince(previous.capturedAt)
+        let progressDelta = incoming.progress - previous.progress
+        // Positive shift = incoming claims playback is BEHIND local clock (stale/lag/stall/rewind).
+        // Negative shift = incoming claims playback is AHEAD of local clock (forward seek / catch-up).
+        let signedStartShift = incomingStart.timeIntervalSince(previousStart)
+
+        // 1. Frozen/stale Spotify Connect snapshot: `progress_ms` did not advance while playing
+        //    over >= 0.5s of wall-clock time. Keep local anchor & previous capture timestamp so
+        //    consecutive frozen polls remain recognized as stale.
+        if elapsedBetweenPolls >= 0.5, abs(progressDelta) < Self.frozenProgressThreshold {
+            return ExternalTrackInfo(
+                source: incoming.source,
+                title: incoming.title,
+                artist: incoming.artist,
+                album: incoming.album,
+                duration: incoming.duration,
+                progress: previous.progress,
+                isPlaying: incoming.isPlaying,
+                capturedAt: previous.capturedAt,
+                playbackStartDate: previousStart
+            )
+        }
+
+        // 2. Genuine backward seek or track restart: reported `progress_ms` actually decreased.
+        if progressDelta < -Self.backwardSeekThreshold {
+            pendingBackwardAnchor = nil
+            return incoming
+        }
+
+        // 3. Tiny network jitter (< 0.45s): keep existing anchor for smooth playback.
+        if abs(signedStartShift) < Self.jitterDeadband {
+            pendingBackwardAnchor = nil
+            return ExternalTrackInfo(
+                source: incoming.source,
+                title: incoming.title,
+                artist: incoming.artist,
+                album: incoming.album,
+                duration: incoming.duration,
+                progress: incoming.progress,
+                isPlaying: incoming.isPlaying,
+                capturedAt: incoming.capturedAt,
+                playbackStartDate: previousStart
+            )
+        }
+
+        // 4. High-RTT cellular spike (> 3s): don't corrupt a good anchor unless it's an unmistakable seek.
+        if rtt > Self.highRTTThreshold, abs(signedStartShift) <= rtt + 1.0 {
+            return ExternalTrackInfo(
+                source: incoming.source,
+                title: incoming.title,
+                artist: incoming.artist,
+                album: incoming.album,
+                duration: incoming.duration,
+                progress: incoming.progress,
+                isPlaying: incoming.isPlaying,
+                capturedAt: incoming.capturedAt,
+                playbackStartDate: previousStart
+            )
+        }
+
+        // 5. Forward correction (Spotify is ahead of local clock): stale responses cannot come
+        //    from the future, so accept immediately to catch forward seeks & initial lag.
+        if signedStartShift < 0 {
+            pendingBackwardAnchor = nil
+            return incoming
+        }
+
+        // 6. Backward drift while `progress_ms` still advanced (Spotify Connect background lag vs.
+        //    genuine cellular audio stall). Require two agreeing consecutive polls before pulling the
+        //    anchor backward so creeping cloud lag can never drag lyrics verses behind.
+        if let pending = pendingBackwardAnchor,
+           abs(incomingStart.timeIntervalSince(pending)) < Self.jitterDeadband {
+            pendingBackwardAnchor = nil
+            return incoming
+        }
+
+        pendingBackwardAnchor = incomingStart
         return ExternalTrackInfo(
             source: incoming.source,
             title: incoming.title,

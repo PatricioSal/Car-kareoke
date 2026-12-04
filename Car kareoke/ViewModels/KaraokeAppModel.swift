@@ -229,8 +229,7 @@ public final class KaraokeAppModel: ObservableObject {
         if let resumeStart = manualResumeStartDate {
             return resumeStart
         }
-        if activeSource == .spotify,
-           let start = externalTrack?.effectiveStartDate(syncOffsetSeconds: settings.syncOffsetSeconds) {
+        if let start = externalTrack?.effectiveStartDate(syncOffsetSeconds: settings.syncOffsetSeconds) {
             return start
         }
         return Date().addingTimeInterval(-adjustedPlaybackTime)
@@ -523,7 +522,7 @@ public final class KaraokeAppModel: ObservableObject {
         case .appleMusic:
             appleMusicMonitor.pollSystemPlayer()
         case .spotify:
-            await spotifyClient.pollOnce()
+            await spotifyClient.pollOnce(forceReanchor: true)
         }
 
         let snappedTime = adjustedPlaybackTime
@@ -771,19 +770,21 @@ public final class KaraokeAppModel: ObservableObject {
 
         let liveAdjusted = adjustedPlaybackTime
         let drift = abs(liveAdjusted - syncEngine.currentTime)
+        let shouldForceRefresh = playStateChanged || (manualResumeStartDate == nil && drift > 2.5)
 
         if track.isPlaying {
             startExternalSyncTimer(for: source)
+            if shouldForceRefresh {
+                syncEngine.update(for: liveAdjusted, forceNotify: false)
+            }
         } else {
             syncEngine.stopSyncing()
             syncEngine.update(for: liveAdjusted, forceNotify: false)
         }
 
         // Push an immediate Live Activity refresh on play/pause transitions or seeks (> 2.5s).
-        if playStateChanged || (manualResumeStartDate == nil && drift > 2.5) {
-            if let song = currentSong {
-                pushLiveActivity(for: song, forceImmediate: true, ensureActive: true)
-            }
+        if shouldForceRefresh, let song = currentSong {
+            pushLiveActivity(for: song, forceImmediate: true, ensureActive: true)
         }
     }
 

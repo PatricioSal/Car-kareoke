@@ -323,6 +323,17 @@ struct SettingsView: View {
                     .foregroundStyle(KaraokeTheme.textSecondary)
             }
             .listRowBackground(KaraokeTheme.surface)
+
+            LabeledContent("Live Activity IPC") {
+                Text("\(model.liveActivityManager.lastUpdateLatencyMs) ms · \(model.liveActivityManager.droppedUpdateCount) skipped")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(
+                        model.liveActivityManager.lastUpdateLatencyMs >= 500
+                            ? KaraokeTheme.amber
+                            : KaraokeTheme.textSecondary
+                    )
+            }
+            .listRowBackground(KaraokeTheme.surface)
         } header: {
             Text("Diagnostics")
         } footer: {
