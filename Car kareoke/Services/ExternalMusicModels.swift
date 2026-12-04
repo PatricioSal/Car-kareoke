@@ -115,6 +115,25 @@ public nonisolated struct ExternalTrackInfo: Equatable, Hashable, Sendable {
         guard let start = playbackStartDate else { return nil }
         return start.addingTimeInterval(-syncOffsetSeconds)
     }
+
+    /// Returns a copy pinned to `playbackStartDate` while optionally retaining an earlier `progress`/`capturedAt`.
+    internal func anchoring(
+        playbackStartDate: Date,
+        progress: TimeInterval? = nil,
+        capturedAt: Date? = nil
+    ) -> ExternalTrackInfo {
+        ExternalTrackInfo(
+            source: source,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: duration,
+            progress: progress ?? self.progress,
+            isPlaying: isPlaying,
+            capturedAt: capturedAt ?? self.capturedAt,
+            playbackStartDate: playbackStartDate
+        )
+    }
 }
 
 public nonisolated struct LyricsFetchResult: Equatable, Hashable, Sendable {

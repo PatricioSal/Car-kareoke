@@ -80,7 +80,6 @@ public final class SpotifyClient: NSObject, ObservableObject {
     private var inFlightRefreshTask: Task<Void, Error>?
     private var consecutiveEmptyPolls: Int = 0
     private var pendingBackwardAnchor: Date?
-    private var pendingForceReanchor: Bool = false
     private let session: URLSession
 
     public init(session: URLSession = .shared) {
@@ -181,7 +180,6 @@ public final class SpotifyClient: NSObject, ObservableObject {
         isRateLimited = false
         consecutiveEmptyPolls = 0
         pendingBackwardAnchor = nil
-        pendingForceReanchor = false
         statusMessage = "Disconnected from Spotify"
     }
 
@@ -217,7 +215,6 @@ public final class SpotifyClient: NSObject, ObservableObject {
         isMonitoring = true
         consecutiveEmptyPolls = 0
         pendingBackwardAnchor = nil
-        pendingForceReanchor = false
         statusMessage = "Checking Spotify playback…"
 
         pollTask = Task { [weak self] in
@@ -241,30 +238,29 @@ public final class SpotifyClient: NSObject, ObservableObject {
         isMonitoring = false
     }
 
-    /// Coalesces overlapping polls (background loop + Resync) so only one HTTP request runs at a time.
-    /// Pass `forceReanchor: true` from explicit user Resync to accept Spotify's fresh position immediately.
+    /// Coalesces overlapping background polls so only one HTTP request runs at a time.
+    /// Pass `forceReanchor: true` from explicit user Resync to run a fresh request after any
+    /// in-flight poll and accept Spotify's fresh position immediately.
     @discardableResult
     public func pollOnce(forceReanchor: Bool = false) async -> Double {
-        if forceReanchor {
-            pendingForceReanchor = true
-        }
-        if let existing = inFlightPollTask {
-            return await existing.value
+        while let existing = inFlightPollTask {
+            let existingResult = await existing.value
+            guard forceReanchor else { return existingResult }
         }
         let task = Task<Double, Never> { @MainActor [weak self] in
             guard let self else { return Self.activePollInterval }
-            return await self.performPollOnce()
+            defer { self.inFlightPollTask = nil }
+            return await self.performPollOnce(forceReanchor: forceReanchor)
         }
         inFlightPollTask = task
-        let result = await task.value
-        inFlightPollTask = nil
-        return result
+        return await task.value
     }
 
-    private func performPollOnce() async -> Double {
-        defer { pendingForceReanchor = false }
+    private func performPollOnce(forceReanchor: Bool) async -> Double {
+        guard isConnected else { return 0 }
         do {
             let token = try await validAccessToken()
+            guard isConnected else { return 0 }
             var request = URLRequest(
                 url: URL(string: "https://api.spotify.com/v1/me/player/currently-playing")!,
                 cachePolicy: .reloadIgnoringLocalCacheData,
@@ -275,6 +271,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
 
             let requestStartedAt = Date()
             let (data, response) = try await session.data(for: request)
+            guard isConnected else { return 0 }
             let responseReceivedAt = Date()
             let rtt = max(0, responseReceivedAt.timeIntervalSince(requestStartedAt))
             // Midpoint compensates for HTTP round-trip latency when anchoring playbackStartDate.
@@ -300,7 +297,6 @@ public final class SpotifyClient: NSObject, ObservableObject {
             case 200:
                 isRateLimited = false
                 consecutiveEmptyPolls = 0
-                let forceReanchor = pendingForceReanchor
                 if let decoded = try Self.decodeCurrentlyPlaying(from: data, capturedAt: referenceDate) {
                     let stabilized = stabilizePlaybackStart(
                         decoded,
@@ -327,8 +323,10 @@ public final class SpotifyClient: NSObject, ObservableObject {
                 if refreshToken != nil {
                     do {
                         try await refreshAccessToken()
+                        guard isConnected else { return 0 }
                         return 1.5
                     } catch SpotifyError.unauthorized, SpotifyError.missingClientID {
+                        guard isConnected else { return 0 }
                         handlePermanentAuthFailure()
                         return 0
                     }
@@ -348,9 +346,11 @@ public final class SpotifyClient: NSObject, ObservableObject {
                 return pollMode.activeInterval
             }
         } catch SpotifyError.unauthorized {
+            guard isConnected else { return 0 }
             handlePermanentAuthFailure()
             return 0
         } catch {
+            guard isConnected else { return 0 }
             // Transient network error (e.g. cellular drop while driving): preserve tokens & retry cleanly.
             statusMessage = "Waiting for connection: \(error.localizedDescription)"
             return pollMode.activeInterval
@@ -439,16 +439,11 @@ public final class SpotifyClient: NSObject, ObservableObject {
         //    over >= 0.5s of wall-clock time. Keep local anchor & previous capture timestamp so
         //    consecutive frozen polls remain recognized as stale.
         if elapsedBetweenPolls >= 0.5, abs(progressDelta) < Self.frozenProgressThreshold {
-            return ExternalTrackInfo(
-                source: incoming.source,
-                title: incoming.title,
-                artist: incoming.artist,
-                album: incoming.album,
-                duration: incoming.duration,
+            pendingBackwardAnchor = nil
+            return incoming.anchoring(
+                playbackStartDate: previousStart,
                 progress: previous.progress,
-                isPlaying: incoming.isPlaying,
-                capturedAt: previous.capturedAt,
-                playbackStartDate: previousStart
+                capturedAt: previous.capturedAt
             )
         }
 
@@ -461,31 +456,16 @@ public final class SpotifyClient: NSObject, ObservableObject {
         // 3. Tiny network jitter (< 0.45s): keep existing anchor for smooth playback.
         if abs(signedStartShift) < Self.jitterDeadband {
             pendingBackwardAnchor = nil
-            return ExternalTrackInfo(
-                source: incoming.source,
-                title: incoming.title,
-                artist: incoming.artist,
-                album: incoming.album,
-                duration: incoming.duration,
-                progress: incoming.progress,
-                isPlaying: incoming.isPlaying,
-                capturedAt: incoming.capturedAt,
-                playbackStartDate: previousStart
-            )
+            return incoming.anchoring(playbackStartDate: previousStart)
         }
 
         // 4. High-RTT cellular spike (> 3s): don't corrupt a good anchor unless it's an unmistakable seek.
         if rtt > Self.highRTTThreshold, abs(signedStartShift) <= rtt + 1.0 {
-            return ExternalTrackInfo(
-                source: incoming.source,
-                title: incoming.title,
-                artist: incoming.artist,
-                album: incoming.album,
-                duration: incoming.duration,
-                progress: incoming.progress,
-                isPlaying: incoming.isPlaying,
-                capturedAt: incoming.capturedAt,
-                playbackStartDate: previousStart
+            pendingBackwardAnchor = nil
+            return incoming.anchoring(
+                playbackStartDate: previousStart,
+                progress: previous.progress,
+                capturedAt: previous.capturedAt
             )
         }
 
@@ -506,17 +486,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
         }
 
         pendingBackwardAnchor = incomingStart
-        return ExternalTrackInfo(
-            source: incoming.source,
-            title: incoming.title,
-            artist: incoming.artist,
-            album: incoming.album,
-            duration: incoming.duration,
-            progress: incoming.progress,
-            isPlaying: incoming.isPlaying,
-            capturedAt: incoming.capturedAt,
-            playbackStartDate: previousStart
-        )
+        return incoming.anchoring(playbackStartDate: previousStart)
     }
 
     // MARK: - Token Management & PKCE Helpers
@@ -596,6 +566,7 @@ public final class SpotifyClient: NSObject, ObservableObject {
         ])
 
         let (data, response) = try await session.data(for: request)
+        guard isConnected else { return }
         guard let http = response as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }

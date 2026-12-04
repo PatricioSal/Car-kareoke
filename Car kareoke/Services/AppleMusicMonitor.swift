@@ -183,17 +183,7 @@ public final class AppleMusicMonitor: ObservableObject {
               abs(incomingStart.timeIntervalSince(previousStart)) < 0.45 else {
             return incoming
         }
-        return ExternalTrackInfo(
-            source: incoming.source,
-            title: incoming.title,
-            artist: incoming.artist,
-            album: incoming.album,
-            duration: incoming.duration,
-            progress: incoming.progress,
-            isPlaying: incoming.isPlaying,
-            capturedAt: incoming.capturedAt,
-            playbackStartDate: previousStart
-        )
+        return incoming.anchoring(playbackStartDate: previousStart)
     }
 
     public func pollSystemPlayer() {

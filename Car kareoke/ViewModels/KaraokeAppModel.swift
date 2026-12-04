@@ -525,6 +525,8 @@ public final class KaraokeAppModel: ObservableObject {
             await spotifyClient.pollOnce(forceReanchor: true)
         }
 
+        guard activeSource == source else { return }
+
         let snappedTime = adjustedPlaybackTime
         syncEngine.update(for: snappedTime, forceNotify: true)
 
@@ -770,7 +772,16 @@ public final class KaraokeAppModel: ObservableObject {
 
         let liveAdjusted = adjustedPlaybackTime
         let drift = abs(liveAdjusted - syncEngine.currentTime)
-        let shouldForceRefresh = playStateChanged || (manualResumeStartDate == nil && drift > 2.5)
+        let anchorShifted: Bool
+        switch (previousTrack?.playbackStartDate, track.playbackStartDate) {
+        case (nil, nil):
+            anchorShifted = false
+        case let (lhs?, rhs?):
+            anchorShifted = abs(lhs.timeIntervalSince(rhs)) >= 0.75
+        default:
+            anchorShifted = true
+        }
+        let shouldForceRefresh = playStateChanged || (manualResumeStartDate == nil && (drift > 2.5 || anchorShifted))
 
         if track.isPlaying {
             startExternalSyncTimer(for: source)
@@ -782,7 +793,7 @@ public final class KaraokeAppModel: ObservableObject {
             syncEngine.update(for: liveAdjusted, forceNotify: false)
         }
 
-        // Push an immediate Live Activity refresh on play/pause transitions or seeks (> 2.5s).
+        // Push an immediate Live Activity refresh on play/pause transitions, seeks, or meaningful anchor shifts.
         if shouldForceRefresh, let song = currentSong {
             pushLiveActivity(for: song, forceImmediate: true, ensureActive: true)
         }
